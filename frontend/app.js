@@ -2323,10 +2323,31 @@ async function waitForNewDevice() {
   }, 4000);
 }
 
+// navigator.clipboard exists only on https or localhost. On the LAN address (http://<server IP>) it is missing,
+// so fall back to a hidden textarea + execCommand('copy'), which plain http allows on a click.
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch (_error) { /* fall through */ }
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+  document.body.appendChild(area);
+  area.select();
+  area.setSelectionRange(0, text.length);
+  const done = document.execCommand('copy');
+  area.remove();
+  if (!done) throw new Error('Copy is blocked by this browser');
+}
+
 async function copyInstallCommand() {
   const text = $('install-command').textContent;
   try {
-    await navigator.clipboard.writeText(text);
+    await copyText(text);
     setText('copy-install', 'Copied');
   } catch (_error) {
     const range = document.createRange();
@@ -3530,7 +3551,7 @@ function wireThreats() {
     const mark = event.target.closest('[data-threat-mark]');
     if (mark) markThreat(mark.dataset.finding, mark.dataset.threatMark);
     const copy = event.target.closest('[data-copy-path]');
-    if (copy) navigator.clipboard.writeText(copy.dataset.copyPath).then(() => toast('Path copied'), () => toast('Copy failed: select the path by hand', 'error'));
+    if (copy) copyText(copy.dataset.copyPath).then(() => toast('Path copied'), () => toast('Copy failed: select the path by hand', 'error'));
   });
   $('threat-explanation').addEventListener('click', (event) => {
     const jump = event.target.closest('[data-threat-jump]');
