@@ -18,6 +18,7 @@ def test_configured_address_beats_the_temporary_ngrok_url(monkeypatch):
     from backend import main
 
     request = SimpleNamespace(base_url="http://localhost:8000/")
+    monkeypatch.setattr(main, "_lan_url", lambda request: None)  # not this laptop's real LAN IP
     monkeypatch.setattr(main.public_url, "ngrok_url", lambda: "https://abc.ngrok-free.app")
     monkeypatch.setenv("SENTINEL_PUBLIC_URL", "http://192.168.1.20")
     assert main._server_url(request) == "http://192.168.1.20"

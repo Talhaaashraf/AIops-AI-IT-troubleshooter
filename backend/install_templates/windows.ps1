@@ -192,7 +192,11 @@ if ($mode -eq 'python') {
   }
   $python = Find-Python
   if (-not $python) {
-    Write-Host '[AIops] Python 3 not found; installing it with winget...'
+    if (@('py', 'python', 'python3') | Where-Object { (Get-Command $_ -ErrorAction SilentlyContinue).Source -like '*WindowsApps*' }) {
+      # Microsoft Store Python runs only for the user who installed it, not for the agent's SYSTEM task.
+      Write-Host '[AIops] The Python on this PC is the Microsoft Store version, which the agent service cannot use.'
+    }
+    Write-Host '[AIops] Python 3 not found; installing it with winget (this can take a few minutes)...'
     winget install -e --id Python.Python.3.12 --scope machine --silent --accept-package-agreements --accept-source-agreements | Out-Null
     $python = Find-Python
     if (-not $python) { throw 'Python 3 is required. Install it from https://www.python.org/downloads/ and re-run this command.' }

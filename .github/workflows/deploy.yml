@@ -37,5 +37,8 @@ jobs:
 
       - name: Build and deploy
         run: |
-          docker compose up -d --build
+          # --pull: build on the newest python:3.12-slim, so Debian's security fixes reach the image on every deploy
+          # (an old cached base keeps the CVEs a scanner reports). `up` then starts what was just built.
+          docker compose build --pull
+          docker compose up -d
           docker image prune -f

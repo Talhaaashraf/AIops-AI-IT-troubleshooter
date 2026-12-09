@@ -159,23 +159,102 @@ def test_chat_answer_carries_the_second_opinion_but_the_fix_card_is_unchanged(mo
     turn = chat_agent.create_turn("printer not printing", target, None, {"source": "agent"}, [], False)
     asyncio.run(chat_agent.run_turn(turn))
     view = chat_agent.public(turn)
-    assert view["second_opinion"]["verdict"] == "disagree" and seen == [("chat", ("FINANCE-PC", "dev1"), "hardware")]
-    assert view["state"] == "done"
+    # Gemini disagreed, so the local AI wrote the answer again and Gemini checked that one too.
+    assert seen == [("chat", ("FINANCE-PC", "dev1"), "hardware"), ("chat_revised", ("FINANCE-PC", "dev1"), "hardware")]
+    assert view["second_opinion"]["verdict"] == "disagree" and view["review"]["revised"] and view["state"] == "done"
 
 
-def test_diagnosis_second_opinion_is_added_after_the_report(monkeypatch):
-    published, saved = [], []
+def _quiet_planner(monkeypatch):
+    monkeypatch.setattr(planner.session_store, "update_session", lambda session_id, **fields: None)
+    monkeypatch.setattr(planner.session_store, "add_step", lambda *a, **k: {})
+    monkeypatch.setattr(planner.events, "publish", lambda session_id, event: None)
+
+
+def test_diagnosis_is_checked_before_it_is_shown_and_an_agreeing_review_changes_nothing(monkeypatch):
+    _quiet_planner(monkeypatch)
     monkeypatch.setattr(ai_verifier, "enabled", lambda: True)
     monkeypatch.setattr(ai_verifier, "verify", lambda *a, **k: {"state": "done", "verdict": "agree", "provider": "gemini", "model": "m", "reason": "fits", "confidence": 0.9, "concerns": []})
-    monkeypatch.setattr(planner.session_store, "update_session", lambda session_id, **fields: saved.append(fields))
-    monkeypatch.setattr(planner.events, "publish", lambda session_id, event: published.append(event))
+
+    async def revise(review):
+        pytest.fail("an agreeing review needs no revision")
     report = {"ai": {"model": "aiops-brain"}, "root_cause": "Disk full", "proposed_fixes": [{"tool_id": "clear_temp_files", "title": "Clear temp files"}]}
-    asyncio.run(planner._second_opinion("s1", Target("dev1", "Windows", "pc", "online"), "slow pc", report, [], [], None))
-    assert report["second_opinion"]["verdict"] == "agree" and saved and published[-1]["type"] == "report"
+    shown, found = asyncio.run(planner._second_opinion("s1", Target("dev1", "Windows", "pc", "online"), "slow pc", report, [], [], None, revise))
+    assert shown is report and shown["second_opinion"]["verdict"] == "agree" and "review" not in shown
 
     rules_only = {"root_cause": "Disk full"}  # a rule-based (instant) diagnosis has no AI answer to check
-    asyncio.run(planner._second_opinion("s2", Target("dev1", "Windows", "pc", "online"), "slow pc", rules_only, [], [], None))
-    assert "second_opinion" not in rules_only
+    shown, _ = asyncio.run(planner._second_opinion("s2", Target("dev1", "Windows", "pc", "online"), "slow pc", rules_only, [], [], None, revise))
+    assert "second_opinion" not in shown
+
+
+def disagree_then_agree(seen):
+    def verify(kind, question, evidence, answer, names=(), specialist=None):
+        seen.append((kind, answer))
+        verdict = "agree" if kind.endswith("_revised") else "disagree"
+        return {"state": "done", "verdict": verdict, "provider": "gemini", "model": "m", "reason": f"{verdict} reason", "confidence": 0.8,
+                "concerns": [] if verdict == "agree" else ["the proxy was never checked"]}
+    return verify
+
+
+def test_when_gemini_disagrees_the_local_ai_revises_the_diagnosis_and_gemini_checks_it_again(monkeypatch):
+    _quiet_planner(monkeypatch)
+    seen, reviews, fresh = [], [], []
+    monkeypatch.setattr(ai_verifier, "enabled", lambda: True)
+    monkeypatch.setattr(ai_verifier, "verify", disagree_then_agree(seen))
+
+    async def revise(review):
+        reviews.append(review)
+        return {"ai": {"model": "aiops-brain"}, "root_cause": "Proxy misconfigured", "proposed_fixes": []}, fresh
+    first = {"ai": {"model": "aiops-brain"}, "root_cause": "DNS down", "proposed_fixes": []}
+    shown, found = asyncio.run(planner._second_opinion("s1", Target("dev1", "Windows", "pc", "online"), "no internet", first, [], [], None, revise))
+    assert shown["root_cause"] == "Proxy misconfigured" and found is fresh
+    assert [kind for kind, _ in seen] == ["diagnosis", "diagnosis_revised"] and seen[1][1]["root_cause"] == "Proxy misconfigured"
+    assert shown["second_opinion"]["verdict"] == "agree"
+    assert shown["review"] == {"revised": True, "first_verdict": "disagree", "first_reason": "disagree reason",
+                               "first_concerns": ["the proxy was never checked"], "previous_answer": "DNS down"}
+    # The local AI reads Gemini's points and its own first answer, and is told the evidence decides.
+    assert "the proxy was never checked" in reviews[0] and "DNS down" in reviews[0] and "the evidence decides" in reviews[0]
+
+
+def test_a_failed_revision_keeps_the_first_diagnosis(monkeypatch):
+    _quiet_planner(monkeypatch)
+    seen = []
+    monkeypatch.setattr(ai_verifier, "enabled", lambda: True)
+    monkeypatch.setattr(ai_verifier, "verify", disagree_then_agree(seen))
+
+    async def fallback(review):  # the model timed out: _ai_report answered from the rules
+        return {"ai": {"fallback": True}, "root_cause": "rules"}, []
+    first = {"ai": {"model": "aiops-brain"}, "root_cause": "DNS down", "proposed_fixes": []}
+    shown, _ = asyncio.run(planner._second_opinion("s1", Target("dev1", "Windows", "pc", "online"), "no internet", first, [], [], None, fallback))
+    assert shown is first and shown["review"]["revised"] is False and shown["second_opinion"]["verdict"] == "disagree"
+    assert [kind for kind, _ in seen] == ["diagnosis"]
+
+
+def test_a_full_diagnosis_saves_only_the_reviewed_report(monkeypatch, tmp_path):
+    """Through _diagnose: the report saved as "diagnosed" is the revised one, and the model saw Gemini's points."""
+    from backend import task_queue
+    from backend.agent_brain.eval_cases import CASES_BY_ID
+    from backend.learning import model_builder, store as learning_store
+    from test_accuracy import DISK_BLAMED, Scripted
+    for module in (session_store, task_queue, learning_store):
+        monkeypatch.setattr(module, "DB_PATH", tmp_path / "t.db")
+    monkeypatch.setattr(model_builder, "LEARNED_DIR", tmp_path / "brain")
+    monkeypatch.setattr(planner, "get_alerts", lambda *args, **kwargs: [])
+    seen = []
+    monkeypatch.setattr(ai_verifier, "enabled", lambda: True)
+    monkeypatch.setattr(ai_verifier, "verify", disagree_then_agree(seen))
+    memory = {**DISK_BLAMED, "cause": "F1", "root_cause": "Memory is 92% used by chrome.exe and the WSL/Docker VM.", "confidence": "high"}
+    provider = Scripted(DISK_BLAMED, memory)
+    monkeypatch.setattr(planner, "get_provider", lambda: provider)
+    case = CASES_BY_ID["slow_memory_win"]
+    session_id = session_store.create_session("dev1", "laptop", case["os_type"], case["issue"], None)
+    target = Target("dev1", case["os_type"], "laptop")
+    asyncio.run(planner._diagnose(session_store.get_session(session_id, include_steps=False), target, "fast", preset_evidence=case["evidence"]))
+    saved = session_store.get_session(session_id)
+    assert saved["status"] == "diagnosed" and saved["report"]["review"]["revised"] and saved["report"]["second_opinion"]["verdict"] == "agree"
+    assert saved["report"]["root_cause"] == memory["root_cause"] and saved["report"]["review"]["previous_answer"]
+    report_prompts = [call["messages"][-1]["content"] for call in provider.calls if call.get("json_mode")]
+    assert len(report_prompts) == 2 and "the proxy was never checked" in report_prompts[1]
+    assert "Review of your first diagnosis" not in report_prompts[0]
 
 
 def test_agreement_score_per_specialist_shows_the_weakest_area(transport):
@@ -209,3 +288,82 @@ def test_learning_stats_include_the_agreement_score(monkeypatch, tmp_path):
     client.post("/login", data={"password": "check-pass-123"}, follow_redirects=False)
     data = client.get("/api/learning/stats").json()["second_opinion"]
     assert data["overall"]["judged"] == 0 and data["weakest"] is None and data["enabled"] is False
+
+
+def test_only_a_real_objection_starts_a_revision():
+    done = {"state": "done", "reason": "r"}
+    assert ai_verifier.needs_revision({**done, "verdict": "disagree", "concerns": []})
+    assert ai_verifier.needs_revision({**done, "verdict": "partly", "concerns": ["cpu number misquoted"]})
+    assert not ai_verifier.needs_revision({**done, "verdict": "partly", "concerns": []})  # nothing specific to fix
+    assert not ai_verifier.needs_revision({**done, "verdict": "agree"})
+    assert not ai_verifier.needs_revision({"state": "unavailable", "verdict": "disagree"}) and not ai_verifier.needs_revision(None)
+
+
+def _chat_turn(monkeypatch, tmp_path, brain, verify):
+    monkeypatch.setattr(session_store, "DB_PATH", tmp_path / "t.db")
+    monkeypatch.setattr(chat_agent, "turns", {})
+    monkeypatch.setattr(chat_agent, "_chat", brain)
+    monkeypatch.setattr(ai_verifier, "enabled", lambda: True)
+    monkeypatch.setattr(ai_verifier, "verify", verify)
+    turn = chat_agent.create_turn("printer not printing", Target("dev1", "Windows", "FINANCE-PC", "offline"), None, {"source": "agent"}, [], False)
+    asyncio.run(chat_agent.run_turn(turn))
+    return turn, chat_agent.public(turn)
+
+
+def test_chat_uses_the_revised_answer_and_tells_the_ai_what_gemini_said(monkeypatch, tmp_path):
+    seen, prompts = [], []
+
+    async def brain(messages, tools=None, **kwargs):
+        if tools:
+            return {"content": "done", "tool_calls": []}
+        prompts.append(messages[-1]["content"])
+        revised = "review_of_your_first_answer" in messages[-1]["content"]
+        return {"content": json.dumps({"plain_explanation": "The proxy blocks it" if revised else "DNS is down"})}
+    turn, view = _chat_turn(monkeypatch, tmp_path, brain, disagree_then_agree(seen))
+    assert view["reply"]["plain_explanation"] == "The proxy blocks it" and view["second_opinion"]["verdict"] == "agree"
+    assert view["review"]["revised"] and view["review"]["previous_answer"] == "DNS is down"
+    assert "the proxy was never checked" in prompts[1] and [kind for kind, _ in seen] == ["chat", "chat_revised"]
+
+
+def test_chat_keeps_the_first_answer_and_its_card_when_the_revision_fails(monkeypatch, tmp_path):
+    from backend.llm import LLMUnavailableError
+    calls = []
+
+    async def brain(messages, tools=None, **kwargs):
+        if tools:
+            return {"content": "done", "tool_calls": []}
+        calls.append(1)
+        if len(calls) > 1:
+            raise LLMUnavailableError("timed out")
+        return {"content": json.dumps({"plain_explanation": "Restart the spooler"})}
+    turn, view = _chat_turn(monkeypatch, tmp_path, brain, disagree_then_agree([]))
+    assert view["state"] == "done" and view["reply"]["plain_explanation"] == "Restart the spooler"
+    assert view["review"]["revised"] is False and view["second_opinion"]["verdict"] == "disagree"
+
+
+def test_threat_explanation_is_revised_when_gemini_disagrees(monkeypatch):
+    from backend import main
+    seen, reviews = [], []
+    monkeypatch.setattr(ai_verifier, "verify", disagree_then_agree(seen))
+
+    def explain(analysis, think=False, review=None):
+        reviews.append(review)
+        return {"summary": "T2 matters most", "priorities": [{"finding_id": "T2", "why": "running from Temp"}], "next_steps": [], "source": "ai"}
+    monkeypatch.setattr(main, "explain_threats", explain)
+    first = {"summary": "T1 matters most", "priorities": [], "next_steps": [], "source": "ai"}
+    analysis = {"findings": [{"id": "T1", "title": "a"}, {"id": "T2", "title": "b"}]}
+    result = main._reviewed_threat_explanation(Target("dev1", "Windows", "pc", "online"), analysis, False, first)
+    assert result["summary"] == "T2 matters most" and result["review"]["previous_answer"] == "T1 matters most"
+    assert "the proxy was never checked" in reviews[0] and [kind for kind, _ in seen] == ["threat_analysis", "threat_analysis_revised"]
+
+
+def test_the_agreement_score_counts_first_answers_and_shows_revisions_apart(transport):
+    calls, replies = transport
+    enable()
+    intel.configure("gemini", {"per_minute": 100})
+    for kind, verdict in (("diagnosis", "disagree"), ("diagnosis_revised", "agree"), ("chat", "agree")):
+        replies[:] = [gemini_reply({**VERDICT, "verdict": verdict})]
+        ai_verifier.verify(kind, "q", {}, {}, specialist="network")
+    stats = ai_verifier.agreement_stats()
+    assert stats["overall"]["judged"] == 2 and stats["overall"]["agreement_rate"] == 0.5
+    assert stats["after_revision"]["agree"] == 1 and {row["id"] for row in stats["by_kind"]} == {"diagnosis", "diagnosis_revised", "chat"}

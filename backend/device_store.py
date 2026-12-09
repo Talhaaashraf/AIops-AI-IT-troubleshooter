@@ -213,6 +213,13 @@ def set_onboarding_session(device_id, session_id):
         connection.commit()
 
 
+def token_hash_for(device_id):
+    """The stored hash of a device's agent token (the key of its server-identity proof), or None."""
+    with _connect() as connection:
+        row = connection.execute("SELECT agent_token_hash FROM devices WHERE device_id = ?", (str(device_id)[:100],)).fetchone()
+        return row["agent_token_hash"] if row and row["agent_token_hash"] else None
+
+
 def get_device(device_id):
     with _connect() as connection:
         row = connection.execute(

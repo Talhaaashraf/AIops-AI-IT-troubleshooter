@@ -1,15 +1,20 @@
 """Standalone cross-platform health reporter for the central Device Health server."""
 
 import datetime
+import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import platform
+import secrets
 import socket
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlparse
 
 import psutil
 import requests
@@ -203,7 +208,128 @@ class NotEnrolled(Exception):
     """The server rejected this device's token (401): it does not know this device."""
 
 
-def request_with_retry(method, url, **kwargs):
+# --- Finding the server again when its IP changes ---------------------------------------------------------------
+# The server's address is saved at install time. When the router gives the server a new IP, that address stops
+# answering. After a few failed tries the agent looks for its server again: first the addresses the server itself
+# reported (LAN IP, <name>.local, ngrok), then every host of this device's own LAN on the same port. An address is
+# used only after it proves it is THIS agent's server (/api/agents/hello: an HMAC of a fresh nonce keyed with the
+# hash of the agent's token), so a look-alike on the network never gets the token or sends a task.
+REDISCOVER_AFTER_FAILURES = 3
+REDISCOVER_EVERY_SECONDS = 120
+SCAN_HOSTS_PER_NETWORK = 1024  # a /22; a bigger network is searched in this device's own /24
+SCAN_WORKERS = 64
+_finder = {"failures": 0, "last_try": 0.0}
+_finder_lock = threading.Lock()
+
+
+def server_base(config):
+    return config["server_url"].rstrip("/")
+
+
+def proves_server(base, config):
+    """True only when `base` answers with the proof only this agent's own server can make."""
+    device_id = config.get("device_id")
+    if not device_id:
+        return False
+    nonce = secrets.token_hex(16)
+    try:
+        response = requests.get(base + "/api/agents/hello", params={"device": device_id, "nonce": nonce},
+                                headers=_headers(), timeout=4, allow_redirects=False)
+        proof = response.json().get("proof") if response.status_code == 200 else None
+    except Exception:
+        return False
+    key = hashlib.sha256(config["AGENT_TOKEN"].encode("utf-8")).hexdigest().encode("utf-8")
+    expected = hmac.new(key, nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+    return isinstance(proof, str) and hmac.compare_digest(proof, expected)
+
+
+def lan_hosts():
+    """Every other address on this device's private IPv4 networks (no loopback, no 169.254.x)."""
+    hosts = []
+    for addresses in psutil.net_if_addrs().values():
+        for item in addresses:
+            if item.family != socket.AF_INET or not item.netmask:
+                continue
+            try:
+                network = ipaddress.IPv4Network(f"{item.address}/{item.netmask}", strict=False)
+            except ValueError:
+                continue
+            if not network.is_private or network.is_loopback or network.is_link_local:
+                continue
+            if network.num_addresses > SCAN_HOSTS_PER_NETWORK:
+                network = ipaddress.IPv4Network(f"{item.address}/24", strict=False)
+            hosts += [str(host) for host in network.hosts() if str(host) != item.address]
+    return list(dict.fromkeys(hosts))
+
+
+def _port_open(ip, port):
+    try:
+        with socket.create_connection((ip, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _use_server(config, base):
+    old = server_base(config)
+    config["server_url"] = base
+    save_config(config)
+    try:
+        from toolkit import security_monitor
+    except ImportError:
+        from .toolkit import security_monitor
+    security_monitor._transport = (base, config["AGENT_TOKEN"])
+    logging.warning("The server moved: %s -> %s (saved in agent_config.json)", old, base)
+    return True
+
+
+def find_server(config):
+    """Look for this agent's server at a new address. True when it was found and saved. Runs at most every
+    REDISCOVER_EVERY_SECONDS, so an offline server costs one short LAN search every two minutes."""
+    with _finder_lock:
+        if time.monotonic() - _finder["last_try"] < REDISCOVER_EVERY_SECONDS:
+            return False
+        _finder["last_try"] = time.monotonic()
+        current = server_base(config)
+        if proves_server(current, config):
+            return False  # a short outage, not a move
+        for base in config.get("server_candidates") or []:
+            if base.rstrip("/") != current and proves_server(base.rstrip("/"), config):
+                return _use_server(config, base.rstrip("/"))
+        port = urlparse(current).port or 80
+        hosts = lan_hosts()
+        logging.info("Searching %s LAN addresses on port %s for the server", len(hosts), port)
+        with ThreadPoolExecutor(SCAN_WORKERS, thread_name_prefix="sentinel-find") as pool:
+            open_hosts = [ip for ip, is_open in zip(hosts, pool.map(lambda ip: _port_open(ip, port), hosts)) if is_open]
+        for ip in open_hosts:
+            base = f"http://{ip}" if port == 80 else f"http://{ip}:{port}"
+            if base != current and proves_server(base, config):
+                return _use_server(config, base)
+        logging.warning("The server was not found on the LAN; trying again in %ss", REDISCOVER_EVERY_SECONDS)
+        return False
+
+
+def server_unreachable(config):
+    """Count a failed connection; after a few in a row, look for the server. True when it moved."""
+    _finder["failures"] += 1
+    return _finder["failures"] >= REDISCOVER_AFTER_FAILURES and find_server(config)
+
+
+def server_answered():
+    _finder["failures"] = 0
+
+
+def remember_server_urls(config, urls):
+    """Keep the addresses the server reports for itself (used only when the saved one stops answering)."""
+    if not isinstance(urls, list):
+        return
+    clean = [url.rstrip("/") for url in urls if isinstance(url, str) and url.startswith(("http://", "https://")) and len(url) < 200][:5]
+    if clean and clean != config.get("server_candidates"):
+        config["server_candidates"] = clean
+        save_config(config)
+
+
+def request_with_retry(method, url, config=None, **kwargs):
     kwargs["headers"] = _headers(kwargs.get("headers"))
     delay = 1
     while True:
@@ -212,8 +338,16 @@ def request_with_retry(method, url, **kwargs):
             if response.status_code == 401:
                 raise NotEnrolled(f"{url} answered 401: {response.text[:200]}")
             response.raise_for_status()
+            if config is not None:
+                server_answered()
             return response
         except requests.RequestException as error:
+            if config is not None and isinstance(error, (requests.ConnectionError, requests.Timeout)):
+                old = server_base(config)
+                if server_unreachable(config) and url.startswith(old):
+                    url = server_base(config) + url[len(old):]
+                    delay = 1
+                    continue
             logging.warning("Server request failed: %s; retrying in %ss", error, delay)
             time.sleep(delay)
             delay = min(delay * 2, 60)
@@ -281,7 +415,6 @@ def _run_task(config, base, headers, task, slots):
 
 def task_worker(config, device_id):
     """Long-poll the server for diagnose/fix tasks (outbound only, works behind NAT)."""
-    base = config["server_url"].rstrip("/")
     headers = _headers({"Authorization": "Bearer " + config["AGENT_TOKEN"]})
     diagnostics = ThreadPoolExecutor(MAX_PARALLEL_DIAGNOSTICS, thread_name_prefix="sentinel-diag")
     fixes = ThreadPoolExecutor(1, thread_name_prefix="sentinel-fix")
@@ -290,6 +423,7 @@ def task_worker(config, device_id):
     while True:
         # Only claim a task when a worker is free, so claimed tasks never wait in a local queue.
         slots.acquire()
+        base = server_base(config)  # read every time: it changes when the server moved
         try:
             response = requests.get(f"{base}/api/agents/tasks/next", headers=headers, params={"wait": TASK_POLL_WAIT_SECONDS}, timeout=TASK_POLL_WAIT_SECONDS + 15)
             if response.status_code == 404:
@@ -307,6 +441,9 @@ def task_worker(config, device_id):
             pool.submit(_run_task, config, base, headers, task, slots)
         except Exception as error:
             slots.release()
+            if isinstance(error, (requests.ConnectionError, requests.Timeout)) and server_unreachable(config):
+                delay = 2
+                continue  # the server moved; poll the new address now
             logging.warning("Task polling failed: %s; retrying in %ss", error, delay)
             time.sleep(delay)
             delay = min(delay * 2, 60)
@@ -372,7 +509,12 @@ def run():
         spike = cpu_now - cpu_before > 40 or ram_now - ram_before > 40
         payload = {"device_id": device_id, "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(), "diagnostics": report, "spike_detected": spike, "agent_version": TOOLKIT_VERSION}
         try:
-            request_with_retry("POST", config["server_url"].rstrip("/") + "/api/agents/report", headers={"Authorization": "Bearer " + config["AGENT_TOKEN"]}, json=payload)
+            response = request_with_retry("POST", server_base(config) + "/api/agents/report", config=config,
+                                          headers={"Authorization": "Bearer " + config["AGENT_TOKEN"]}, json=payload)
+            try:
+                remember_server_urls(config, response.json().get("server_urls"))
+            except (ValueError, AttributeError):
+                pass  # an older server sends no address list
             logging.info("Report sent; spike_detected=%s", spike)
         except NotEnrolled:
             # A new server, or its database was reset: register again with the same secret (the task worker

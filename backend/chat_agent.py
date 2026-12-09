@@ -60,6 +60,8 @@ ANSWER_PROMPT = """You are AIops, a senior IT support technician. Write your rep
 JSON fields: plain_explanation, technical_root_cause ("" when not relevant), recommendations (list of strings),
 fix ({"tool_id": "...", "args": {...}, "why": "one sentence"} or null)."""
 
+NO_ANSWER = "The AI did not return an answer. Please ask again."
+
 turns = {}
 
 
@@ -74,6 +76,7 @@ def public(turn):
         "turn_id": turn["turn_id"], "state": turn["state"], "phase": turn["phase"], "device_id": turn["device_id"],
         "specialist": specialists.label(turn["specialist"]), "steps": turn["steps"], "reply": turn["reply"], "error": turn["error"],
         "device_context": turn["context"], "can_check": turn["can_check"], "second_opinion": turn.get("second_opinion"),
+        "review": turn.get("review"),
         "proposal": None if not proposal else {key: proposal.get(key) for key in (
             "id", "tool_id", "args", "risk", "title", "why", "state", "result", "verify", "expires")},
     }
@@ -162,7 +165,8 @@ def _fix_tools(turn):
     return fix_catalog(turn["target"].os_type, only) or None
 
 
-async def _answer(turn, notes):
+async def _answer(turn, notes, review=None):
+    """review: the reviewer's points on a first answer (ai_verifier.review_note); the answer is then written again."""
     catalog = _fix_tools(turn)
     guidance = "\n".join(filter(None, [knowledge.retrieve(turn["message"], turn["playbook"], mode="fast"), knowledge.retrieve_codes(turn["message"], turn["evidence"])]))
     content = {
@@ -174,9 +178,12 @@ async def _answer(turn, notes):
         "reference_guidance": guidance,
         "fix_tools": catalog or "none: do not propose a fix",
     }
+    if review:
+        content["review_of_your_first_answer"] = review
     messages = [{"role": "system", "content": ANSWER_PROMPT}] + turn["history"] + [
         {"role": "user", "content": specialists.instructions(turn["specialist"]) + json.dumps(content, default=str, ensure_ascii=False)}]
-    turn["phase"] = "The AI is thinking" if turn["think"] else "The AI is writing the answer"
+    turn["phase"] = ("The AI is re-checking its answer against Gemini's points" if review
+                     else "The AI is thinking" if turn["think"] else "The AI is writing the answer")
     reply = await _chat(messages, json_mode=True, max_tokens=REPORT_THINKING_MAX_TOKENS if turn["think"] else CHAT_MAX_TOKENS, think=turn["think"])
     raw, _truncated = parse_reply(reply.get("content") or "")
     if not raw.get("plain_explanation") and turn["think"]:
@@ -186,7 +193,7 @@ async def _answer(turn, notes):
     text = str(raw.get("plain_explanation") or reply.get("content") or "").strip()
     recommendations = raw.get("recommendations")
     answer = {
-        "plain_explanation": text[:4000] or "The AI did not return an answer. Please ask again.",
+        "plain_explanation": text[:4000] or NO_ANSWER,
         "technical_root_cause": str(raw.get("technical_root_cause") or "")[:2000],
         "recommendations": [str(item)[:400] for item in recommendations][:8] if isinstance(recommendations, list) else [],
     }
@@ -206,7 +213,7 @@ async def run_turn(turn):
     try:
         notes = await _investigate(turn) if turn["can_check"] else ""
         answer = await _answer(turn, notes)
-        await _second_opinion(turn, answer)
+        answer = await _second_opinion(turn, answer, notes)
         finish(turn, answer)
     except LLMUnavailableError as error:
         logger.warning("Chat turn %s: AI unavailable: %s", turn["turn_id"], error)
@@ -217,19 +224,46 @@ async def run_turn(turn):
     await asyncio.to_thread(_record_turn, turn)
 
 
-async def _second_opinion(turn, answer):
-    """Optional Gemini check of this answer against the checks just run. A badge only: never gates the fix card."""
+async def _second_opinion(turn, answer, notes=""):
+    """Optional review loop. Gemini checks the answer against the checks just run; when it disagrees, the local AI
+    writes the answer once more with Gemini's points and Gemini checks that one. Gemini never gates or runs the fix
+    card: the local AI's answer (and its card) is what the user gets. Returns the answer to show."""
     if not await asyncio.to_thread(ai_verifier.enabled):
-        return
-    turn["phase"] = "Gemini is checking the answer"
+        return answer
     evidence = [{"check": tool_id, "args": args, "summary": result.get("summary"), "data": result.get("data")}
                 for tool_id, args, result in turn["evidence"]] or {"device_context": turn["context"]}
-    local = {**answer, "proposed_fix": (turn.get("proposal") or {}).get("title")}
-    try:
-        turn["second_opinion"] = await asyncio.to_thread(ai_verifier.verify, "chat", turn["message"], evidence, local,
-                                                         (turn["target"].label, turn["device_id"]), turn["specialist"]["id"])
-    except Exception:
-        logger.exception("Chat turn %s: second opinion failed", turn["turn_id"])
+
+    async def check(kind, current):
+        local = {**current, "proposed_fix": (turn.get("proposal") or {}).get("title")}
+        try:
+            return await asyncio.to_thread(ai_verifier.verify, kind, turn["message"], evidence, local,
+                                           (turn["target"].label, turn["device_id"]), turn["specialist"]["id"])
+        except Exception:
+            logger.exception("Chat turn %s: second opinion failed", turn["turn_id"])
+            return None
+
+    turn["phase"] = "Gemini is checking the answer"
+    opinion = await check("chat", answer)
+    if ai_verifier.needs_revision(opinion):
+        first, first_proposal = answer, turn.get("proposal")
+        review = ai_verifier.review_note(opinion, {**first, "proposed_fix": (first_proposal or {}).get("title")})
+        turn["proposal"] = None  # the revised answer brings its own card, or none
+        try:
+            answer = await _answer(turn, notes, review=review)
+            if answer["plain_explanation"] == NO_ANSWER:
+                raise ValueError("the revised answer was empty")
+        except Exception:  # keep the first answer and its card: a failed revision must not lose them
+            logger.exception("Chat turn %s: revision after review failed", turn["turn_id"])
+            turn["proposal"] = first_proposal
+            turn["review"] = ai_verifier.review_record(opinion, False, note="The AI could not write a revised answer; this is its first answer.")
+            turn["second_opinion"] = opinion
+            return first
+        turn["phase"] = "Gemini is checking the revised answer"
+        again = await check("chat" + ai_verifier.REVISED, answer)
+        turn["review"] = ai_verifier.review_record(opinion, True, first.get("plain_explanation"))
+        opinion = again or {**opinion, "state": "unavailable", "reason": "Gemini could not check the revised answer."}
+    turn["second_opinion"] = opinion
+    return answer
 
 
 def _record_turn(turn):
@@ -241,6 +275,7 @@ def _record_turn(turn):
         "summary": (turn["reply"] or {}).get("plain_explanation") or turn["error"],
         "proposed_fix": {"tool_id": proposal.get("tool_id"), "args": proposal.get("args")} if proposal else None,
         "second_opinion": {key: (turn.get("second_opinion") or {}).get(key) for key in ("provider", "model", "state", "verdict", "reason")} if turn.get("second_opinion") else None,
+        "review": turn.get("review"),
         "approved_by": None, "note": "Chat: read-only checks only; any fix waits for a person's approval.",
     })
 

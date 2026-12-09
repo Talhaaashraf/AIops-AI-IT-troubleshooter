@@ -425,8 +425,9 @@ def _schema_completion(messages, schema, max_tokens, think=False):
     return get_provider().chat(messages, json_mode=schema, max_tokens=max_tokens, think=False)["content"]
 
 
-def explain_threats(analysis, think=False):
-    """What the findings mean and which come first. Advice only: actions are approved per finding in the dashboard."""
+def explain_threats(analysis, think=False, review=None):
+    """What the findings mean and which come first. Advice only: actions are approved per finding in the dashboard.
+    review: the reviewer's points on a first explanation (ai_verifier.review_note); it is then written again."""
     ids = [finding["id"] for finding in analysis["findings"][:MAX_THREAT_FINDINGS]] or ["none"]
     schema = {"type": "object", "required": ["summary", "priorities", "next_steps"], "properties": {
         "summary": {"type": "string"},
@@ -435,7 +436,8 @@ def explain_threats(analysis, think=False):
         "next_steps": {"type": "array", "items": {"type": "string"}}}}
     raw = _schema_completion([
         {"role": "system", "content": THREAT_PROMPT + ' Schema: {"summary": "2-3 sentences", "priorities": [{"finding_id": "T1", "why": "..."}], "next_steps": ["..."]}.'},
-        {"role": "user", "content": f"Device platform: {analysis.get('platform')}\nFindings:\n{_threat_context(analysis)}"},
+        {"role": "user", "content": f"Device platform: {analysis.get('platform')}\nFindings:\n{_threat_context(analysis)}"
+                                    + (f"\n\nReview of your first explanation:\n{review}" if review else "")},
     ], schema, 500, think)
     try:
         result = _loads_lenient(raw)

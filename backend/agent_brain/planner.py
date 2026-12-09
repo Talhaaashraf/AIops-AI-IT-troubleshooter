@@ -932,21 +932,34 @@ async def _diagnose(session, target, mode, preset_evidence=None):
     evidence_seconds = time.perf_counter() - started
 
     learned_fixes = await asyncio.to_thread(learning_store.learned_fixes_for, issue, target.os_type, playbook_id=(playbook or {}).get("id"))
+
+    def complete(report, similar, found):
+        """The same grounding for a first and a revised AI diagnosis: rules check the root cause and the fixes."""
+        report = ground_root_cause(report, playbook, found, evidence)
+        report = add_learned_fixes(report, learned_fixes, target.os_type)
+        report = add_rule_fixes(report, found, target.os_type)
+        report["proposed_fixes"] = ground_fixes(filter_relevant_fixes(report["proposed_fixes"], playbook), report, found, playbook)
+        report["similar_cases"] = [{"session_id": case["session_id"], "issue": case["issue"][:160], "root_cause": (case.get("effective_root_cause") or "")[:240], "outcome": case["outcome"]} for case in similar]
+        report["quick_findings"] = found
+        report["mode"] = mode
+        report["playbook_id"] = (playbook or {}).get("id")
+        report["specialist"] = specialists.label(specialist)
+        link_solutions(complete_solutions(report, playbook, found, target.os_type, evidence))
+        enrich_report(report, found, playbook, evidence, issue)
+        return report
+
     if mode == "instant":
         report, similar = _rule_based_report(found, issue, target.os_type, note, playbook), []
     else:
         report, similar, found = await _ai_report(session_id, target, issue, playbook, evidence, found, mode, warm_up, specialist)
-    report = ground_root_cause(report, playbook, found, evidence)
-    report = add_learned_fixes(report, learned_fixes, target.os_type)
-    report = add_rule_fixes(report, found, target.os_type)
-    report["proposed_fixes"] = ground_fixes(filter_relevant_fixes(report["proposed_fixes"], playbook), report, found, playbook)
-    report["similar_cases"] = [{"session_id": case["session_id"], "issue": case["issue"][:160], "root_cause": (case.get("effective_root_cause") or "")[:240], "outcome": case["outcome"]} for case in similar]
-    report["quick_findings"] = found
-    report["mode"] = mode
-    report["playbook_id"] = (playbook or {}).get("id")
-    report["specialist"] = specialists.label(specialist)
-    link_solutions(complete_solutions(report, playbook, found, target.os_type, evidence))
-    enrich_report(report, found, playbook, evidence, issue)
+    report = complete(report, similar, found)
+
+    async def revise(review):
+        revised, _, revised_found = await _ai_report(session_id, target, issue, playbook, evidence, found, mode, None, specialist, review=review)
+        return complete(revised, similar, revised_found), revised_found
+
+    # Reviewed before it is shown: a fix index the operator approves must point at the diagnosis they saw.
+    report, found = await _second_opinion(session_id, target, issue, report, found, evidence, playbook, revise)
     # Fleet correlation: is the same kind of problem hitting several devices? Read-only, best-effort.
     if not is_container_target(target.device_id):
         try:
@@ -960,33 +973,58 @@ async def _diagnose(session, target, mode, preset_evidence=None):
     await asyncio.to_thread(_record_diagnosis, session, target, report, found)
     events.publish(session_id, {"type": "report", "report": report})
     _publish_status(session_id, "diagnosed", f"Diagnosis ready in {total:.0f}s")
-    await _second_opinion(session_id, target, issue, report, found, evidence, playbook)
 
 
-async def _second_opinion(session_id, target, issue, report, found, evidence, playbook):
-    """Optional: Gemini checks the local AI's diagnosis against the same evidence, after the diagnosis is already
-    shown. Off unless enabled in settings; its verdict is a badge only and never gates or runs a fix."""
+def _diagnosis_answer(report):
+    return {"root_cause": report.get("root_cause"), "confidence": report.get("confidence"), "evidence": report.get("evidence"),
+            "proposed_fixes": [fix.get("title") or fix.get("tool_id") for fix in report.get("proposed_fixes") or [] if isinstance(fix, dict)]}
+
+
+async def _second_opinion(session_id, target, issue, report, found, evidence, playbook, revise=None):
+    """Optional review loop (off unless Gemini is enabled in settings). Gemini checks the local AI's diagnosis against
+    the same evidence. When it disagrees, `revise` has the local AI write the diagnosis once more with Gemini's points,
+    and Gemini checks that one. The local AI's answer is always the one shown; Gemini never gates or runs a fix.
+    Returns (report, found) to show."""
     if not report.get("ai") or not await asyncio.to_thread(ai_verifier.enabled):
-        return
-    _think(session_id, "Asking Gemini for a second opinion on this diagnosis (device names are masked).")
-    evidence_view = {"findings": findings.findings_block(found, playbook), "checks": evidence_digest(evidence)}
-    answer = {"root_cause": report.get("root_cause"), "confidence": report.get("confidence"), "evidence": report.get("evidence"),
-              "proposed_fixes": [fix.get("title") or fix.get("tool_id") for fix in report.get("proposed_fixes") or [] if isinstance(fix, dict)]}
-    try:
-        opinion = await asyncio.to_thread(ai_verifier.verify, "diagnosis", issue, evidence_view, answer, (target.label, target.device_id),
-                                          (report.get("specialist") or {}).get("id"))
-    except Exception:
-        logger.exception("Troubleshoot %s: second opinion failed", session_id)
-        return
+        return report, found
+    _think(session_id, "Asking Gemini to check this diagnosis (device names are masked).")
+    _publish_status(session_id, "running", "Gemini is checking the diagnosis")
+    names, specialist_id = (target.label, target.device_id), (report.get("specialist") or {}).get("id")
+
+    async def check(kind, answer_report, answer_found):
+        evidence_view = {"findings": findings.findings_block(answer_found, playbook), "checks": evidence_digest(evidence)}
+        try:
+            return await asyncio.to_thread(ai_verifier.verify, kind, issue, evidence_view, _diagnosis_answer(answer_report), names, specialist_id)
+        except Exception:
+            logger.exception("Troubleshoot %s: second opinion failed", session_id)
+            return None
+
+    opinion = await check("diagnosis", report, found)
     if not opinion:
-        return
+        return report, found
+    if revise and not report["ai"].get("fallback") and ai_verifier.needs_revision(opinion):
+        _think(session_id, f"Gemini {'disagrees' if opinion['verdict'] == 'disagree' else 'partly agrees'}: {opinion.get('reason', '')[:300]} "
+                           "The local AI is re-examining the evidence.")
+        revised = None
+        try:
+            revised, revised_found = await revise(ai_verifier.review_note(opinion, _diagnosis_answer(report)))
+        except Exception:  # the first diagnosis is still a good answer; a failed revision must not lose it
+            logger.exception("Troubleshoot %s: revision after review failed", session_id)
+        if revised and not (revised.get("ai") or {}).get("fallback"):
+            _publish_status(session_id, "running", "Gemini is checking the revised diagnosis")
+            again = await check("diagnosis" + ai_verifier.REVISED, revised, revised_found)
+            revised["review"] = ai_verifier.review_record(opinion, True, report.get("root_cause"))
+            report, found = revised, revised_found
+            opinion = again or {**opinion, "state": "unavailable", "reason": "Gemini could not check the revised diagnosis."}
+            _think(session_id, "The local AI revised its diagnosis after Gemini's review.")
+        else:
+            report["review"] = ai_verifier.review_record(opinion, False, note="The local AI could not write a revised diagnosis; this is its first answer.")
     report["second_opinion"] = opinion
-    session_store.update_session(session_id, report=report)
     await asyncio.to_thread(decision_log.record, "second_opinion", session_id, {
-        "device": target.label, "device_id": target.device_id, "question": issue[:500], "provider": opinion["provider"], "model": opinion["model"],
-        "state": opinion["state"], "verdict": opinion.get("verdict"), "summary": opinion.get("reason"), "approved_by": None,
-        "note": "Second opinion only; it never changes anything on a device."})
-    events.publish(session_id, {"type": "report", "report": report})
+        "device": target.label, "device_id": target.device_id, "question": issue[:500], "provider": opinion.get("provider"), "model": opinion.get("model"),
+        "state": opinion.get("state"), "verdict": opinion.get("verdict"), "summary": opinion.get("reason"), "review": report.get("review"),
+        "approved_by": None, "note": "Second opinion only; it never changes anything on a device."})
+    return report, found
 
 
 RECENT_ALERT_SECONDS = 6 * 3600
@@ -1005,7 +1043,9 @@ def _recent_alert_lines(alerts, limit=3):
     return lines[:limit]
 
 
-async def _ai_report(session_id, target, issue, playbook, evidence, found, mode, warm_up, specialist=None):
+async def _ai_report(session_id, target, issue, playbook, evidence, found, mode, warm_up, specialist=None, review=None):
+    """review: the reviewer's points on a first diagnosis (ai_verifier.review_note). The AI then writes the diagnosis
+    again from the evidence already collected: no new investigation, and the same schema as the first answer."""
     specialist = specialist or specialists.route(playbook)
     alerts = get_alerts(10, "local-server" if target.is_local else target.device_id)
     alert_lines = "\n".join(f"- [{alert['severity']}] {alert['category']}: {alert['description']}" for alert in alerts) or "- none"
@@ -1021,7 +1061,7 @@ async def _ai_report(session_id, target, issue, playbook, evidence, found, mode,
 
     notes = ""
     rounds = investigation_rounds(mode, playbook)
-    if rounds:
+    if rounds and not review:
         checked = len(evidence)
         try:
             notes = await _investigate(session_id, target, issue, evidence, found_block, alert_lines, past_cases, rounds, playbook, specialist)
@@ -1050,10 +1090,12 @@ async def _ai_report(session_id, target, issue, playbook, evidence, found, mode,
                                     + (f"\n\nKnown codes seen (how to read them, not automatic causes):\n{codes_block}" if codes_block else "")
                                     + ("\n\nRecent monitoring alerts:\n" + "\n".join(recent) if recent else "")
                                     + (f"\n\nInvestigator notes: {notes}" if notes else "") + past_cases
-                                    + f"\n\nFix tools you may name (id, risk, args: what it does):\n{fix_catalog(target.os_type, only) or '- none'}"},
+                                    + f"\n\nFix tools you may name (id, risk, args: what it does):\n{fix_catalog(target.os_type, only) or '- none'}"
+                                    + (f"\n\nReview of your first diagnosis:\n{review}" if review else "")},
     ]
     thinking = diagnosis_thinking(mode)
-    _publish_status(session_id, "running", "AI is thinking deeply about the diagnosis" if thinking else "AI is writing the diagnosis")
+    _publish_status(session_id, "running", "AI is re-checking its diagnosis against the reviewer's points" if review
+                    else "AI is thinking deeply about the diagnosis" if thinking else "AI is writing the diagnosis")
     try:
         reply = await _chat(report_messages, json_mode=schema, max_tokens=REPORT_THINKING_MAX_TOKENS if thinking else REPORT_MAX_TOKENS,
                             think=thinking, on_delta=_thinking_publisher(session_id))
@@ -1342,6 +1384,7 @@ def _record_diagnosis(session, target, report, found):
         "solutions": [{key: item.get(key) for key in ("title", "why", "steps", "risk", "tool_id", "source", "scope")} for item in report.get("solutions") or []],
         "findings": [item["title"] for item in found], "evidence": report.get("evidence"),
         "reasoning_summary": tail_at_sentence(report.get("reasoning"), 1500), "reasoning_source": report.get("reasoning_source"), "timing": report.get("timing"),
+        "second_opinion": (report.get("second_opinion") or {}).get("verdict"), "review": report.get("review"),
         "approved_by": None, "note": "Suggestions only: nothing was changed on the device.",
     })
 

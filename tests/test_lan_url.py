@@ -36,15 +36,43 @@ def test_auto_uses_the_detected_ip_and_follows_a_change(host_ip, monkeypatch):
     assert main._server_url(request()) == "http://10.164.68.201"
 
 
-def test_a_fixed_address_still_wins_and_a_stale_one_is_flagged(host_ip, monkeypatch):
+def test_a_stale_lan_ip_in_the_setting_is_replaced_by_the_detected_one_and_flagged(host_ip, monkeypatch):
+    # The real case: .env still says .170, the server is now .168. Agents must get .168, never the dead .170.
     monkeypatch.setenv("SENTINEL_PUBLIC_URL", "http://10.164.68.170")
     monkeypatch.setattr(main, "_lan_url", lambda req: public_url.lan_url())
-    host_ip.write_text("10.164.68.201")
-    assert main._server_url(request()) == "http://10.164.68.170"
+    host_ip.write_text("10.164.68.168")
+    assert main._server_url(request()) == "http://10.164.68.168"
     info = main.enrollment_info(request())
-    assert info["lan_url"] == "http://10.164.68.201" and "10.164.68.201" in info["lan_note"]
-    host_ip.write_text("10.164.68.170")
-    assert main.enrollment_info(request())["lan_note"] is None
+    assert info["server_url"] == "http://10.164.68.168" and "10.164.68.170" in info["lan_note"] and "auto" in info["lan_note"]
+    host_ip.write_text("10.164.68.170")  # still the server's address: the setting is used as written
+    assert main._server_url(request()) == "http://10.164.68.170" and main.enrollment_info(request())["lan_note"] is None
+
+
+def test_a_fixed_name_or_public_address_still_wins(host_ip, monkeypatch):
+    monkeypatch.setattr(main, "_lan_url", lambda req: public_url.lan_url())
+    host_ip.write_text("10.164.68.168")
+    for fixed in ("http://aiops.office.example", "https://abc.ngrok-free.app", "http://10.164.68.168:8080"):
+        monkeypatch.setenv("SENTINEL_PUBLIC_URL", fixed)
+        assert main._server_url(request()) == fixed
+
+
+def test_without_a_detected_ip_the_address_the_device_used_replaces_a_stale_one(monkeypatch):
+    monkeypatch.setattr(public_url, "ngrok_url", lambda: None)
+    monkeypatch.setattr(main, "_lan_url", lambda req: None)
+    monkeypatch.setenv("SENTINEL_PUBLIC_URL", "http://10.164.68.170")
+    used = SimpleNamespace(url=SimpleNamespace(port=None, hostname="10.164.68.168"), base_url="http://10.164.68.168/")
+    assert main._server_url(used) == "http://10.164.68.168"
+    by_name = SimpleNamespace(url=SimpleNamespace(port=None, hostname="aiops.local"), base_url="http://aiops.local/")
+    assert main._server_url(by_name) == "http://10.164.68.170"  # a name proves nothing about the old IP
+
+
+def test_the_windows_install_script_carries_the_current_address(host_ip, monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("SENTINEL_PUBLIC_URL", "http://10.164.68.170")
+    monkeypatch.setattr(main, "_lan_url", lambda req: public_url.lan_url())
+    host_ip.write_text("10.164.68.168")
+    text = TestClient(main.app).get("/install/windows.ps1").text
+    assert "$Server = 'http://10.164.68.168'" in text and "10.164.68.170" not in text
 
 
 def test_without_a_setting_or_ngrok_the_detected_ip_beats_localhost(host_ip, monkeypatch):

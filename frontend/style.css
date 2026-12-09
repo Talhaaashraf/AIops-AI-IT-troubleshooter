@@ -808,6 +808,9 @@ select.field-input { cursor: pointer; }
 .second-opinion.partly { border-left-color: #f59e0b; }
 .second-opinion.disagree { border-left-color: #ef4444; }
 .second-opinion.unavailable { border: none; padding: 0; }
+.second-opinion-review { margin: 4px 0 10px; }
+.second-opinion-review summary { cursor: pointer; }
+.second-opinion-review p, .second-opinion-review ul { margin: 4px 0 4px 14px; }
 .ti-agreement.match { color: #22c55e; }
 .ti-agreement.mismatch { color: #ef4444; font-weight: 600; }
 .weakest-row td { color: #f59e0b; font-weight: 600; }

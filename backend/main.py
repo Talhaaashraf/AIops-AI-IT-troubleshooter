@@ -1,6 +1,8 @@
 """FastAPI server for a local, Wazuh-inspired, AI-powered device health monitor."""
 
 import asyncio
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -39,7 +41,7 @@ from .ai_technician import AIModelUnavailableError, AIUnavailableError, ai_statu
 from .alert_store import add_alert, get_alerts
 from .auth import SESSION_COOKIE_NAME, auth_enabled, check_password, has_valid_session, is_public_path, session_token
 from .collectors import collect_report
-from .device_store import MIN_SELF_TOKEN_LENGTH, claim_onboarding, create_pending_token, delete_device, get_device, get_device_by_token, get_latest_report, is_valid_install_token, list_devices, mark_offline_devices, register_device, save_report, set_onboarding_session
+from .device_store import MIN_SELF_TOKEN_LENGTH, claim_onboarding, create_pending_token, delete_device, get_device, get_device_by_token, get_latest_report, token_hash_for, is_valid_install_token, list_devices, mark_offline_devices, register_device, save_report, set_onboarding_session
 from .event_logs import collect_event_log_report
 from .rules_engine import evaluate_event_log_rules, evaluate_performance_rules, evaluate_rules, evaluate_security_rules, health_from_report
 from .security_checks import collect_security_report
@@ -501,7 +503,51 @@ def agent_report(payload: dict, request: Request):
     security_store.job_create(device_id, kind="baseline")
     if onboarding_enabled():
         _ensure_onboarding(device)
-    return {"accepted": True, "device_id": device_id, "alerts_created": len(alerts_for_report)}
+    return {"accepted": True, "device_id": device_id, "alerts_created": len(alerts_for_report),
+            "server_urls": _agent_server_urls(request)}
+
+
+AGENT_NONCE_PATTERN = re.compile(r"^[0-9a-f]{32,64}$")
+MDNS_HOST_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _mdns_url(request):
+    """http://<host name>.local: Windows 10+, macOS and most Linux desktops resolve it on the LAN (mDNS) whatever
+    IP the router hands out, as long as the server runs avahi (Ubuntu desktop does by default)."""
+    host = (server_identity.host_hostname() or "").split(".")[0]
+    if not MDNS_HOST_PATTERN.fullmatch(host):
+        return None
+    port = None if Path("/.dockerenv").exists() else getattr(getattr(request, "url", None), "port", None)
+    return f"http://{host.lower()}.local" + (f":{port}" if port not in (None, 80) else "")
+
+
+def _agent_server_urls(request):
+    """Every address this server can be reached at right now. Agents keep the list, and when their saved address
+    stops answering (the server's IP changed) they try these, then search the LAN; each is checked with
+    /api/agents/hello before it is used."""
+    urls = []
+    for source in (lambda: _configured_url(request), lambda: _lan_url(request), lambda: _mdns_url(request), public_url.ngrok_url):
+        try:
+            url = (source() or "").strip().rstrip("/")
+        except Exception:  # a lookup that fails must never break a report
+            continue
+        if url and SERVER_URL_PATTERN.fullmatch(url) and url not in urls:
+            urls.append(url)
+    return urls[:5]
+
+
+@app.get("/api/agents/hello")
+def agent_hello(device: str = "", nonce: str = ""):
+    """Lets an agent that lost its server (the server's IP changed) check that an address really is ITS AIops
+    server before it sends its token there or runs a task from it. The proof is HMAC(sha256(agent token), nonce):
+    only a server holding that device's token hash can make it, so a look-alike on the LAN cannot lure the agent
+    away. It reveals nothing else; an unknown device or a bad nonce just gets no proof."""
+    proof = None
+    if AGENT_NONCE_PATTERN.fullmatch(nonce or "") and 0 < len(device or "") <= 100:
+        key = token_hash_for(device)
+        if key:
+            proof = hmac.new(key.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+    return {"service": "aiops", "proof": proof}
 
 
 ONBOARDING_ISSUE = "Onboarding health check: full diagnosis of a newly connected device"
@@ -1105,11 +1151,37 @@ def threat_explain(device_id: str, payload: dict):
         result = {**threat_rules.rules_explanation(analysis), "source": "rules", "note": "The AI gave no usable answer"}
     _record_ai("threat_analysis", target.device_id, think, {"summary": result["summary"], "priorities": result["priorities"], "steps": result["next_steps"]})
     if result.get("source") == "ai":
-        # Optional Gemini check of the local analysis (masked names; advice only, never an action).
-        from . import ai_verifier
-        evidence = [{key: item.get(key) for key in ("id", "title", "severity", "status", "source", "path", "detail")} for item in analysis["findings"][:40]]
-        result["second_opinion"] = ai_verifier.verify("threat_analysis", "Which security findings matter most on this device, and why?", evidence,
-                                                      {"summary": result["summary"], "priorities": result["priorities"]}, (target.label, target.device_id), "security")
+        result = _reviewed_threat_explanation(target, analysis, think, result)
+    return result
+
+
+def _reviewed_threat_explanation(target, analysis, think, result):
+    """Optional review loop (masked names; advice only, never an action): Gemini checks the local explanation, and when
+    it disagrees the local AI writes it once more with Gemini's points, which Gemini then checks."""
+    from . import ai_verifier
+    question = "Which security findings matter most on this device, and why?"
+    evidence = [{key: item.get(key) for key in ("id", "title", "severity", "status", "source", "path", "detail")} for item in analysis["findings"][:40]]
+    names = (target.label, target.device_id)
+
+    def answer(item):
+        return {"summary": item["summary"], "priorities": item["priorities"]}
+
+    opinion = ai_verifier.verify("threat_analysis", question, evidence, answer(result), names, "security")
+    if ai_verifier.needs_revision(opinion):
+        try:
+            revised = explain_threats(analysis, think=think, review=ai_verifier.review_note(opinion, answer(result)))
+        except (AIModelUnavailableError, AIUnavailableError) as error:
+            logger.warning("Threat explanation revision failed: %s", error)
+            revised = None
+        if revised and revised["summary"]:
+            again = ai_verifier.verify("threat_analysis" + ai_verifier.REVISED, question, evidence, answer(revised), names, "security")
+            _record_ai("threat_analysis", target.device_id, think, {"summary": revised["summary"], "priorities": revised["priorities"],
+                                                                     "steps": revised["next_steps"], "revised_after_review": True})
+            revised["review"] = ai_verifier.review_record(opinion, True, result["summary"])
+            result, opinion = revised, again or {**opinion, "state": "unavailable", "reason": "Gemini could not check the revised explanation."}
+        else:
+            result["review"] = ai_verifier.review_record(opinion, False, note="The local AI could not write a revised explanation; this is its first answer.")
+    result["second_opinion"] = opinion
     return result
 
 
@@ -2013,9 +2085,23 @@ def _lan_url(request):
 
 
 def _configured_url(request):
-    """SENTINEL_PUBLIC_URL as set; "auto" means the detected LAN address (follows a DHCP change by itself)."""
+    """SENTINEL_PUBLIC_URL as set; "auto" means the detected LAN address (follows a DHCP change by itself).
+
+    A LAN IP that this server no longer has (DHCP moved it) is never handed to agents: it would install them
+    pointing at a dead address. The detected LAN address replaces it, or, when that is unknown, the private
+    address the device itself just used to reach this server (the install script came from there, so it works)."""
     value = os.getenv("SENTINEL_PUBLIC_URL", "").strip()
-    return (_lan_url(request) or "") if value.lower() == "auto" else value
+    lan = _lan_url(request)
+    if value.lower() == "auto":
+        return lan or ""
+    if lan and _stale_lan_note(value, lan):
+        return lan
+    if not lan:
+        configured_host = urlparse(value).hostname or ""
+        used = getattr(getattr(request, "url", None), "hostname", None) or ""
+        if public_url._usable(configured_host) and public_url._usable(used) and used != configured_host:
+            return str(request.base_url).rstrip("/")
+    return value
 
 
 def _server_url(request, override=None):
@@ -2037,7 +2123,7 @@ def _stale_lan_note(configured, lan):
     host = urlparse(configured).hostname or ""
     if lan and public_url._usable(host) and host != urlparse(lan).hostname:
         return (f"SENTINEL_PUBLIC_URL points at {host}, but this server's LAN IP is now {urlparse(lan).hostname}. "
-                "Devices can't reach the old address. Use the detected one, or set SENTINEL_PUBLIC_URL=auto in .env.")
+                "AIops gives devices the detected address instead. To stop this note, set SENTINEL_PUBLIC_URL=auto in .env.")
     return None
 
 
@@ -2054,7 +2140,7 @@ def enrollment_info(request: Request):
     lan = _lan_url(request)
     return {"open": open_enrollment(), "server_url": _server_url(request), "ngrok_url": ngrok,
             "ngrok_note": "Use it for devices outside this network. Free ngrok URLs change when ngrok restarts, so devices installed with it must re-run the install command after a change." if ngrok else None,
-            "lan_url": lan, "lan_note": _stale_lan_note(_configured_url(request), lan)}
+            "lan_url": lan, "lan_note": _stale_lan_note(os.getenv("SENTINEL_PUBLIC_URL", "").strip(), lan)}
 
 
 def _require_install_token(token):

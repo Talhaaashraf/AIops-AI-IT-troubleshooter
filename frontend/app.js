@@ -1234,13 +1234,26 @@ function renderChatProgress(element, turn) {
 }
 
 // Gemini's second opinion on a local AI answer (shown only when it is enabled in Threat Intelligence settings).
-function secondOpinionHtml(op) {
+// review: Gemini questioned the first answer and the local AI wrote it again (or could not).
+function secondOpinionHtml(op, review) {
   if (!op) return '';
-  if (op.state !== 'done') return `<p class="second-opinion unavailable soft-label">${escapeHtml(op.reason || 'Second opinion unavailable.')}</p>`;
+  const reviewed = reviewHtml(review);
+  if (op.state !== 'done') return `${reviewed}<p class="second-opinion unavailable soft-label">${escapeHtml(op.reason || 'Second opinion unavailable.')}</p>`;
   const label = { agree: 'Gemini agrees', partly: 'Gemini partly agrees', disagree: 'Gemini disagrees' }[op.verdict] || 'Gemini';
   const concerns = (op.concerns || []).length ? `<ul>${op.concerns.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '';
   return `<div class="second-opinion ${escapeHtml(op.verdict)}"><strong>${label}</strong> <span class="soft-label">${escapeHtml(op.model || '')} · confidence ${Math.round((Number(op.confidence) || 0) * 100)}%</span>
-    <p>${escapeHtml(op.reason)}</p>${concerns}<small class="soft-label">${escapeHtml(op.note || 'Second opinion only.')}</small></div>`;
+    <p>${escapeHtml(op.reason)}</p>${concerns}<small class="soft-label">${escapeHtml(op.note || 'Second opinion only.')}</small></div>${reviewed}`;
+}
+
+function reviewHtml(review) {
+  if (!review) return '';
+  const first = { disagree: 'disagreed with', partly: 'partly agreed with' }[review.first_verdict] || 'questioned';
+  const concerns = (review.first_concerns || []).length ? `<ul>${review.first_concerns.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '';
+  const head = review.revised ? `Revised after review: Gemini ${first} the first answer, so the local AI re-checked the evidence and wrote this one.`
+    : `Gemini ${first} the answer. ${review.note || ''}`;
+  return `<details class="second-opinion-review soft-label"><summary>${escapeHtml(head)}</summary>
+    <p>Gemini's first reason: ${escapeHtml(review.first_reason || '')}</p>${concerns}
+    ${review.previous_answer ? `<p>First answer: ${escapeHtml(review.previous_answer)}</p>` : ''}</details>`;
 }
 
 function renderChatTurnExtras(element, turn) {
@@ -1255,7 +1268,7 @@ function renderChatTurnExtras(element, turn) {
     details.append(summary, chatStepsList(turn.steps));
     element.appendChild(details);
   }
-  element.insertAdjacentHTML('beforeend', secondOpinionHtml(turn.second_opinion));
+  element.insertAdjacentHTML('beforeend', secondOpinionHtml(turn.second_opinion, turn.review));
   if (turn.proposal) element.appendChild(chatProposalCard(turn));
 }
 
@@ -2875,7 +2888,7 @@ function renderTroubleshootSession(session) {
       <strong>${escapeHtml(report.root_cause)}</strong>
       ${report.remaining_uncertainty ? `<p class="ts-uncertainty soft-label">Remaining uncertainty: ${escapeHtml(report.remaining_uncertainty)}</p>` : ''}
     </div>
-    ${secondOpinionHtml(report.second_opinion)}
+    ${secondOpinionHtml(report.second_opinion, report.review)}
     ${renderEscalation(report)}
     ${renderFleet(report)}
     ${evidence ? `<small class="ts-label">EVIDENCE</small><ul class="ts-list">${evidence}</ul>` : ''}
@@ -3022,6 +3035,8 @@ function renderAgreement(data) {
   if (!data.enabled) parts.push('Gemini second opinion is off (turn it on in Threat Intelligence Settings).');
   parts.push(`${overall.judged || 0} answers checked${overall.unavailable ? `, ${overall.unavailable} not checked (Gemini unavailable or over budget)` : ''}.`);
   if (data.weakest) parts.push(`Weakest area: ${SPECIALIST_NAMES[data.weakest] || data.weakest}.`);
+  const revised = data.after_revision || {};
+  if (revised.judged) parts.push(`${revised.judged} answer(s) revised after Gemini disagreed; Gemini agreed with ${score(revised.agreement_rate)} of the revised answers.`);
   parts.push(data.note || '');
   setText('learn-agree-summary', parts.join(' '));
   $('learn-agree').innerHTML = (data.by_specialist || []).filter((row) => row.judged).map((row) => `
@@ -3443,7 +3458,7 @@ async function explainThreats() {
       <p>${escapeHtml(data.summary)}</p>
       ${data.priorities.length ? `<ol>${data.priorities.map((item) => `<li><a href="#threat-${escapeHtml(item.finding_id)}" data-threat-jump="${escapeHtml(item.finding_id)}">${escapeHtml(item.finding_id)}</a>: ${escapeHtml(item.why)}</li>`).join('')}</ol>` : ''}
       ${data.next_steps.length ? `<p class="kicker">Next steps</p><ul>${data.next_steps.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}</ul>` : ''}
-      ${secondOpinionHtml(data.second_opinion)}`;
+      ${secondOpinionHtml(data.second_opinion, data.review)}`;
   } catch (error) {
     box.innerHTML = `<p class="soft-label">${escapeHtml(friendlyError(error))}</p>`;
   }
