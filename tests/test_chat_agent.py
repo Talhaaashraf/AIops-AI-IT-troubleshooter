@@ -5,7 +5,7 @@ import json
 import pytest
 from fastapi import HTTPException
 
-from backend import chat_agent, main, task_queue
+from backend import auth, chat_agent, main, task_queue
 from backend.agent_brain import session_store
 from backend.agent_brain.executor import Target
 
@@ -218,4 +218,4 @@ def test_the_login_page(monkeypatch):
     assert "cdn." not in page.text  # works on a LAN server without internet
     assert client.post("/login", data={"password": "wrong"}, follow_redirects=False).headers["location"] == "/login?error=1"
     signed_in = client.post("/login", data={"password": "check-pass-123"}, follow_redirects=False)
-    assert signed_in.status_code == 303 and "Max-Age=2592000" in signed_in.headers["set-cookie"]
+    assert signed_in.status_code == 303 and f"Max-Age={auth.SESSION_MAX_AGE_SECONDS}" in signed_in.headers["set-cookie"]

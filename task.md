@@ -302,6 +302,16 @@ Ask Technician becomes **AI Chat**: the user describes a problem in plain words,
   - Hybrid Analysis address is now `https://hybrid-analysis.com/api/v2` (www. answers 301).
   - `SENTINEL_INTELLIGENCE_MASTER_KEY` set in `.env`, so threat-intel keys survive a restart (encrypted in the database).
   - Validation: 477 tests pass. Live: VirusTotal and Hybrid Analysis connected; the 3 Groq report routes answer. Gemini key is valid, but every Gemini model answered 503 "high demand" at test time.
+- [x] Pick several common problems (up to 3) for one diagnosis (2026-12-21): the chips toggle; the API takes `playbook_ids`
+  (`playbook_id` still works) and stores them "+"-joined. The checks of every problem run once each. Fixes, related
+  findings and tips are the union of the problems picked; a check-up in the mix allows everything. The specialist is used
+  only when one specialist owns every problem picked, otherwise the general technician.
+  - Validation: 482 tests pass (5 new in `tests/test_multi_playbook.py`). Live: printer + no internet ran printer_status, check_internet and wifi_status in one session.
+- [x] OWASP Top 10 security pass (2026-12-21):
+  - Checked: pip-audit (no known vulnerable packages), bandit (SQL and agent warnings reviewed: placeholders/allow-lists, no injection), auth on every route, agent tokens, WebSockets.
+  - Fixed: sessions are signed with their issue time and expire after 7 days (a new password ends all); login locks an address for 15 min after 5 wrong passwords, and logs failures; cross-site POST/PUT/PATCH/DELETE and WebSockets are refused (Origin / Sec-Fetch-Site); CSP with `script-src 'self'` (inline scripts moved to `login.js`, `theme.js`), X-Frame-Options, nosniff, Referrer-Policy, Permissions-Policy, HSTS on https, `no-store` on the API; nginx sends only the real client address and hides its version; `no-new-privileges` on sentinel and nginx; `OPEN_ENROLLMENT=false` in this `.env`.
+  - Validation: 487 tests (5 new in `tests/test_web_security.py`); live through nginx, 13 of 13 checks pass. `test_parallel_phase_runs_tools_concurrently` is timing-based and can fail on a busy laptop (passes alone).
+  - Still open: HTTPS on the LAN (agents send their token over http there; ngrok is https), the container runs as root, and the dashboard password is short (10 characters).
 - [ ] Vector search, phase 2: playbook routing by meaning when keywords find no playbook. Phase 3: backup AI answers and event logs
 
 ## Phase 17: Recheck button after a diagnosis (2026-11-20)

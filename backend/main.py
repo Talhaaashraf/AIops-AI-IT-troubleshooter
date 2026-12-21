@@ -41,7 +41,8 @@ from .llm import answering_provider as llm_answering
 from .llm import get_provider as get_llm_provider
 from .ai_technician import AIModelUnavailableError, AIUnavailableError, ai_status, chat, diagnose, diagnose_logs, explain_threats, is_ai_available, normalize_chat_history, review_leftovers, threat_chat
 from .alert_store import add_alert, get_alerts
-from .auth import SESSION_COOKIE_NAME, auth_enabled, check_password, has_valid_session, is_public_path, session_token
+from .auth import (SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECONDS, auth_enabled, check_password, has_valid_session, is_public_path,
+                   login_wait_seconds, record_login, session_token)
 from .collectors import collect_report
 from .device_store import MIN_SELF_TOKEN_LENGTH, claim_onboarding, create_pending_token, delete_device, get_device, get_device_by_token, get_latest_report, token_hash_for, is_valid_install_token, list_devices, mark_offline_devices, register_device, save_report, set_onboarding_session
 from .event_logs import collect_event_log_report
@@ -106,20 +107,58 @@ def require_admin(request):
         raise HTTPException(status_code=401, detail="Admin authentication required")
 
 
+def _content_security_policy(request):
+    """Scripts only from this server's own files (no inline script, no eval): an injected <script> or onclick=
+    in any rendered text cannot run. Inline styles stay allowed (progress bars set widths)."""
+    host = request.headers.get("host", "")
+    return ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+            f"media-src 'self' blob:; font-src 'self' data:; connect-src 'self' ws://{host} wss://{host}; "
+            "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+
 @app.middleware("http")
-async def revalidate_frontend_middleware(request: Request, call_next):
-    """Without this, browsers keep serving a cached dashboard for hours after an update, so new
-    features (e.g. the model switcher) do not appear. no-cache still allows cheap ETag 304s."""
+async def security_headers_middleware(request: Request, call_next):
+    """Browser protections on every response (OWASP secure headers). Without the cache rule, browsers keep serving
+    a cached dashboard for hours after an update; no-cache still allows cheap ETag 304s."""
     response = await call_next(request)
     path = request.url.path
+    headers = response.headers
     if path == "/" or path == "/login" or path.startswith("/static/"):
-        response.headers["Cache-Control"] = "no-cache"
+        headers["Cache-Control"] = "no-cache"
+    elif path.startswith("/api/"):
+        headers.setdefault("Cache-Control", "no-store")  # device data and keys' status never sit in a shared cache
+    if not path.startswith(("/docs", "/redoc")):  # the API docs page loads its own scripts from a CDN
+        headers["Content-Security-Policy"] = _content_security_policy(request)
+    headers["X-Content-Type-Options"] = "nosniff"
+    headers["X-Frame-Options"] = "DENY"
+    headers["Referrer-Policy"] = "no-referrer"
+    headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    headers["Permissions-Policy"] = "camera=(self), microphone=(self), geolocation=(), payment=(), usb=()"
+    if request.url.scheme == "https":
+        headers["Strict-Transport-Security"] = "max-age=31536000"
     return response
+
+
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def same_origin(headers):
+    """False for a request another website made the browser send (cross-site request forgery). Agents and scripts
+    send no Origin header and pass; browsers always say where a POST or a WebSocket comes from."""
+    if headers.get("sec-fetch-site") == "cross-site":
+        return False
+    origin = headers.get("origin")
+    if origin is None:
+        return True
+    return origin != "null" and urlparse(origin).netloc.lower() == headers.get("host", "").lower()
 
 
 @app.middleware("http")
 async def dashboard_auth_middleware(request: Request, call_next):
     path = request.url.path
+    if request.method in UNSAFE_METHODS and not same_origin(request.headers):
+        logger.warning("Refused a cross-site %s %s from %s", request.method, path, request.headers.get("origin"))
+        return JSONResponse(status_code=403, content={"detail": "Cross-site requests are not allowed"})
     if not auth_enabled() or is_public_path(path):
         return await call_next(request)
     if has_valid_session(request.cookies):
@@ -136,12 +175,21 @@ def login_page():
 
 @app.post("/login", include_in_schema=False)
 async def login_submit(request: Request):
+    address = request.client.host if request.client else "unknown"
+    wait = login_wait_seconds(address)
+    if wait:
+        logger.warning("Login refused for %s: too many wrong passwords (wait %ss)", address, wait)
+        return RedirectResponse(url="/login?error=locked", status_code=303)
     form = await request.form()
-    if not check_password(str(form.get("password", ""))):
+    ok = check_password(str(form.get("password", "")))
+    record_login(address, ok)
+    if not ok:
+        logger.warning("Wrong dashboard password from %s", address)
         return RedirectResponse(url="/login?error=1", status_code=303)
+    logger.info("Dashboard login from %s", address)
     response = RedirectResponse(url="/", status_code=303)
     # Secure over https (ngrok); plain http on the LAN still needs a non-secure cookie to work.
-    response.set_cookie(SESSION_COOKIE_NAME, session_token(), httponly=True, samesite="lax", max_age=60 * 60 * 24 * 30, secure=request.url.scheme == "https")
+    response.set_cookie(SESSION_COOKIE_NAME, session_token(), httponly=True, samesite="lax", max_age=SESSION_MAX_AGE_SECONDS, secure=request.url.scheme == "https")
     return response
 
 
@@ -360,7 +408,8 @@ def server_identity_endpoint():
 @app.websocket("/ws/monitor")
 async def monitor(websocket: WebSocket):
     await websocket.accept()
-    if not has_valid_session(websocket.cookies):
+    # Origin too: another website must not open this socket with the operator's cookie (cross-site WebSocket hijacking).
+    if not has_valid_session(websocket.cookies) or not same_origin(websocket.headers):
         await websocket.close(code=4401)
         return
     connections.add(websocket)
@@ -2003,7 +2052,7 @@ def fleet_overview():
 @app.websocket("/ws/troubleshoot/{session_id}")
 async def troubleshoot_stream(websocket: WebSocket, session_id: str):
     await websocket.accept()
-    if not has_valid_session(websocket.cookies):
+    if not has_valid_session(websocket.cookies) or not same_origin(websocket.headers):
         await websocket.close(code=4401)
         return
     queue = troubleshoot_events.subscribe(session_id)

@@ -79,6 +79,9 @@ services:
     image: sentinel-troubleshooter:latest
     logging: *logging
     restart: unless-stopped
+    # A process inside can never gain more rights than it started with (setuid binaries do nothing).
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       model-init:
         condition: service_completed_successfully
@@ -133,6 +136,8 @@ services:
     image: nginx:1.27-alpine
     logging: *logging
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       sentinel:
         condition: service_healthy
