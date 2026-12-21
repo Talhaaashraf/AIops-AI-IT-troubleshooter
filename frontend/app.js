@@ -1256,10 +1256,18 @@ function reviewHtml(review) {
     ${review.previous_answer ? `<p>First answer: ${escapeHtml(review.previous_answer)}</p>` : ''}</details>`;
 }
 
+const BACKUP_AI_NAMES = { groq: 'Groq', gemini: 'Gemini' };
+
+function backupAiLabel(provider) {
+  // Ollama was unavailable, so a cloud AI answered on masked data; the answer is saved to train the local model.
+  return BACKUP_AI_NAMES[provider] ? `Answered by ${BACKUP_AI_NAMES[provider]} (backup: Ollama unavailable)` : '';
+}
+
 function renderChatTurnExtras(element, turn) {
   const meta = document.createElement('p');
   meta.className = 'soft-label';
-  meta.textContent = `${turn.specialist?.name || 'Technician'} · ${turn.steps?.length ? `${turn.steps.length} check(s) run now` : turn.can_check ? 'no check needed' : 'device offline: answered from its last snapshot'}`;
+  const backup = backupAiLabel(turn.answered_by);
+  meta.textContent = `${turn.specialist?.name || 'Technician'} · ${turn.steps?.length ? `${turn.steps.length} check(s) run now` : turn.can_check ? 'no check needed' : 'device offline: answered from its last snapshot'}${backup ? ` · ${backup}` : ''}`;
   element.prepend(meta);
   if ((turn.steps || []).length) {
     const details = document.createElement('details');
@@ -2883,7 +2891,7 @@ function renderTroubleshootSession(session) {
     ${session.status === 'failed' && session.error ? `<p class="ts-error">${escapeHtml(session.error)}</p>` : ''}
     ${timing}
     <div class="ts-root">
-      <div class="ts-badges"><span class="severity severity-${escapeHtml(report.severity)}">${escapeHtml(report.severity)}</span><span class="soft-label">confidence: ${escapeHtml(report.confidence)}</span>${report.specialist ? `<span class="soft-label" title="Same AI brain with this specialist's instructions and checks">${escapeHtml(report.specialist.name)}</span>` : ''}${report.affected_component ? `<span class="soft-label">affected: ${escapeHtml(report.affected_component)}</span>` : ''}</div>
+      <div class="ts-badges"><span class="severity severity-${escapeHtml(report.severity)}">${escapeHtml(report.severity)}</span><span class="soft-label">confidence: ${escapeHtml(report.confidence)}</span>${report.specialist ? `<span class="soft-label" title="Same AI brain with this specialist's instructions and checks">${escapeHtml(report.specialist.name)}</span>` : ''}${report.ai?.backup_for && backupAiLabel(report.ai.provider) ? `<span class="soft-label" title="Device names, users, IP and e-mail addresses were masked. The answer is saved to train the local model.">${escapeHtml(backupAiLabel(report.ai.provider))}</span>` : ''}${report.affected_component ? `<span class="soft-label">affected: ${escapeHtml(report.affected_component)}</span>` : ''}</div>
       <small>ROOT CAUSE</small>
       <strong>${escapeHtml(report.root_cause)}</strong>
       ${report.remaining_uncertainty ? `<p class="ts-uncertainty soft-label">Remaining uncertainty: ${escapeHtml(report.remaining_uncertainty)}</p>` : ''}
@@ -3006,6 +3014,7 @@ async function loadLearning() {
       : `Builds automatically every ${stats.rebuild_every} trusted cases`);
 
     renderAgreement(stats.second_opinion);
+    renderBackupAnswers(stats.backup_answers);
     $('learn-lessons').innerHTML = (lessons.lessons || []).map((line) => `<li>${escapeHtml(line.replace(/^- /, ''))}</li>`).join('')
       || '<li class="soft-label">No lessons yet. Resolve a few issues and give feedback.</li>';
     $('learn-top-fixes').innerHTML = (stats.top_fixes || []).map((fix) => `<tr><td>${escapeHtml(toolLabel(fix.tool_id))}</td><td>${fix.resolved} / ${fix.attempts}</td><td>${Math.round(fix.rate * 100)}%</td></tr>`).join('')
@@ -3024,6 +3033,16 @@ async function loadLearning() {
 }
 
 const SPECIALIST_NAMES = { hardware: 'Hardware', os: 'Operating system', network: 'Network', general: 'General technician', security: 'Security (threats and files)' };
+
+function renderBackupAnswers(data) {
+  // Answers Groq or Gemini gave while Ollama was unavailable, saved (masked) to train the local model later.
+  if (!data) return;
+  const counts = Object.entries(data.by_provider || {}).map(([name, count]) => `${count} ${BACKUP_AI_NAMES[name] || name}`).join(' · ');
+  setText('learn-backup-total', data.total || 0);
+  setText('learn-backup-detail', data.total
+    ? `${counts}. ${data.trainable} usable for training (Gemini's answers are kept but not exported).`
+    : 'None yet. When Ollama is unavailable, Groq or Gemini answers and the answer is saved here for training.');
+}
 
 function renderAgreement(data) {
   // How often the local AI and Gemini agree, per specialist: shows where the local model is weakest.

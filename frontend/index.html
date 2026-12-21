@@ -512,6 +512,7 @@
           </div>
           <div class="button-row">
             <a id="learn-dataset" class="ghost-button" href="/api/learning/dataset">Export training data</a>
+            <a id="learn-backup-dataset" class="ghost-button" href="/api/learning/backup-dataset" title="Masked answers Groq gave while Ollama was unavailable (Gemini's are kept but left out)">Export backup AI answers</a>
             <button id="learn-rebuild" class="primary-button"><svg><use href="#i-brain"/></svg>Rebuild model now</button>
           </div>
         </header>
@@ -520,6 +521,7 @@
           <article class="metric-card"><div class="metric-head"><span>Cases recorded</span></div><div class="metric-number" id="learn-total">--</div><p id="learn-trusted">--</p></article>
           <article class="metric-card"><div class="metric-head"><span>Resolution rate</span></div><div class="metric-number" id="learn-rate">--</div><p id="learn-outcomes">--</p></article>
           <article class="metric-card"><div class="metric-head"><span>Model version</span></div><div class="metric-number" id="learn-version">--</div><p id="learn-model-detail">--</p></article>
+          <article class="metric-card"><div class="metric-head"><span>Backup AI answers</span></div><div class="metric-number" id="learn-backup-total">--</div><p id="learn-backup-detail">--</p></article>
         </div>
         <p id="learn-status" class="soft-label"></p>
 
@@ -693,7 +695,7 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=20261208"></script>
+  <script src="/static/app.js?v=20261219"></script>
   <script src="/static/workbench.js?v=20261105"></script>
   <script src="/static/threat_intelligence.js?v=20261122"></script>
 </body>

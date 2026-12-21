@@ -1,6 +1,7 @@
 """Pluggable LLM providers for the AIops technician and troubleshooting agent.
 
-LLM_PROVIDER=ollama (default, free, runs locally) or LLM_PROVIDER=groq.
+LLM_PROVIDER=ollama (default, free, runs locally) or LLM_PROVIDER=groq. With Ollama, a backup (Groq, then Gemini)
+answers while Ollama is unavailable, with private data masked; see backup.py and LLM_FALLBACK.
 
 All providers speak one normalized message format:
   {"role": "system" | "user", "content": str}
@@ -33,11 +34,23 @@ def get_provider():
             from .groq_provider import GroqProvider
             _provider = GroqProvider()
         elif name == "ollama":
+            from .backup import BackupProvider
             from .ollama_provider import OllamaProvider
-            _provider = OllamaProvider()
+            _provider = BackupProvider(OllamaProvider())
         else:
             raise LLMUnavailableError(f"Unknown LLM_PROVIDER '{name}' (use ollama or groq)")
     return _provider
 
 
-__all__ = ["LLMDisconnectedError", "LLMModelError", "LLMTimeoutError", "LLMUnavailableError", "get_provider", "provider_name"]
+def answering_provider(provider=None):
+    """Who answers the next AI call: "ollama", "groq" or "gemini" (a backup standing in for Ollama)."""
+    provider = provider or get_provider()
+    answering = getattr(type(provider), "answering", None)
+    return answering(provider) if callable(answering) else getattr(provider, "name", "")
+
+
+def is_cloud(name):
+    return name in ("groq", "gemini")
+
+
+__all__ = ["LLMDisconnectedError", "LLMModelError", "LLMTimeoutError", "LLMUnavailableError", "answering_provider", "get_provider", "is_cloud", "provider_name"]

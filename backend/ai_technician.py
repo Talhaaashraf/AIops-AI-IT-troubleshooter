@@ -4,7 +4,7 @@ import json
 import logging
 import re
 
-from .llm import LLMModelError, LLMUnavailableError, get_provider
+from .llm import LLMModelError, LLMUnavailableError, answering_provider, get_provider, is_cloud
 from .llm.base import loads_lenient
 from .llm.brain import BRAIN_PRINCIPLES
 
@@ -387,7 +387,8 @@ MAX_THREAT_FINDINGS = 25
 
 
 def _cloud_ai():
-    return getattr(get_provider(), "name", "") == "groq"
+    """True when Groq answers: chosen in .env, or as the backup while Ollama is unavailable (backend/llm/backup.py)."""
+    return is_cloud(answering_provider(get_provider()))
 
 
 USER_FOLDER = re.compile(r"(?i)([\\/](?:users|home)[\\/])[^\\/]+")
@@ -420,9 +421,10 @@ def _threat_context(analysis):
 
 
 def _schema_completion(messages, schema, max_tokens, think=False):
+    """The provider's reply: {"content", "provider" (set when a backup AI answered), ...}."""
     if think:
-        return get_provider().chat(messages, json_mode=schema, max_tokens=max(max_tokens, THINKING_MAX_TOKENS), think=True, timeout=THINKING_TIMEOUT_SECONDS)["content"]
-    return get_provider().chat(messages, json_mode=schema, max_tokens=max_tokens, think=False)["content"]
+        return get_provider().chat(messages, json_mode=schema, max_tokens=max(max_tokens, THINKING_MAX_TOKENS), think=True, timeout=THINKING_TIMEOUT_SECONDS)
+    return get_provider().chat(messages, json_mode=schema, max_tokens=max_tokens, think=False)
 
 
 def explain_threats(analysis, think=False, review=None):
@@ -434,11 +436,12 @@ def explain_threats(analysis, think=False, review=None):
         "priorities": {"type": "array", "items": {"type": "object", "required": ["finding_id", "why"],
                                                   "properties": {"finding_id": {"type": "string", "enum": ids}, "why": {"type": "string"}}}},
         "next_steps": {"type": "array", "items": {"type": "string"}}}}
-    raw = _schema_completion([
+    reply = _schema_completion([
         {"role": "system", "content": THREAT_PROMPT + ' Schema: {"summary": "2-3 sentences", "priorities": [{"finding_id": "T1", "why": "..."}], "next_steps": ["..."]}.'},
         {"role": "user", "content": f"Device platform: {analysis.get('platform')}\nFindings:\n{_threat_context(analysis)}"
                                     + (f"\n\nReview of your first explanation:\n{review}" if review else "")},
     ], schema, 500, think)
+    raw = reply["content"]
     try:
         result = _loads_lenient(raw)
     except (TypeError, ValueError):
@@ -447,7 +450,8 @@ def explain_threats(analysis, think=False, review=None):
     priorities = [{"finding_id": item["finding_id"], "why": " ".join(str(item.get("why") or "").split())[:300]}
                   for item in result.get("priorities") or [] if isinstance(item, dict) and item.get("finding_id") in known][:5]
     return {"summary": " ".join(str(result.get("summary") or "").split())[:800], "priorities": priorities,
-            "next_steps": [" ".join(str(step).split())[:300] for step in _as_list(result.get("next_steps"))][:6], "source": "ai"}
+            "next_steps": [" ".join(str(step).split())[:300] for step in _as_list(result.get("next_steps"))][:6], "source": "ai",
+            "answered_by": reply.get("provider") or getattr(get_provider(), "name", None)}
 
 
 def threat_chat(message, analysis, history, think=False):
@@ -462,7 +466,7 @@ def threat_chat(message, analysis, history, think=False):
                  ' Schema: {"reply": "...", "finding_id": "T1 or none", "action": "none|rescan|quarantine|kill|delete", "pid": 0}.'}]
     messages.extend(normalize_chat_history(history))
     messages.append({"role": "user", "content": f"Findings:\n{_threat_context(analysis)}\n\nQuestion: {message}"})
-    raw = _schema_completion(messages, schema, 700, think)
+    raw = _schema_completion(messages, schema, 700, think)["content"]
     try:
         result = _loads_lenient(raw)
         if not isinstance(result, dict):

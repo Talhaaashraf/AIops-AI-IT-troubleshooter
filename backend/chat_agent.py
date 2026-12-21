@@ -76,7 +76,7 @@ def public(turn):
         "turn_id": turn["turn_id"], "state": turn["state"], "phase": turn["phase"], "device_id": turn["device_id"],
         "specialist": specialists.label(turn["specialist"]), "steps": turn["steps"], "reply": turn["reply"], "error": turn["error"],
         "device_context": turn["context"], "can_check": turn["can_check"], "second_opinion": turn.get("second_opinion"),
-        "review": turn.get("review"),
+        "review": turn.get("review"), "answered_by": turn.get("answered_by"),
         "proposal": None if not proposal else {key: proposal.get(key) for key in (
             "id", "tool_id", "args", "risk", "title", "why", "state", "result", "verify", "expires")},
     }
@@ -190,6 +190,7 @@ async def _answer(turn, notes, review=None):
         # Thinking used the whole budget: write the answer without it.
         reply = await _chat(messages, json_mode=True, max_tokens=CHAT_MAX_TOKENS, think=False)
         raw, _truncated = parse_reply(reply.get("content") or "")
+    turn["answered_by"] = reply.get("provider")  # set when a backup AI (Groq, Gemini) answered for Ollama
     text = str(raw.get("plain_explanation") or reply.get("content") or "").strip()
     recommendations = raw.get("recommendations")
     answer = {
@@ -228,8 +229,8 @@ async def _second_opinion(turn, answer, notes=""):
     """Optional review loop. Gemini checks the answer against the checks just run; when it disagrees, the local AI
     writes the answer once more with Gemini's points and Gemini checks that one. Gemini never gates or runs the fix
     card: the local AI's answer (and its card) is what the user gets. Returns the answer to show."""
-    if not await asyncio.to_thread(ai_verifier.enabled):
-        return answer
+    if turn.get("answered_by") == "gemini" or not await asyncio.to_thread(ai_verifier.enabled):
+        return answer  # off, or Gemini wrote this answer itself (as the backup AI): it does not review its own answer
     evidence = [{"check": tool_id, "args": args, "summary": result.get("summary"), "data": result.get("data")}
                 for tool_id, args, result in turn["evidence"]] or {"device_context": turn["context"]}
 
@@ -275,7 +276,7 @@ def _record_turn(turn):
         "summary": (turn["reply"] or {}).get("plain_explanation") or turn["error"],
         "proposed_fix": {"tool_id": proposal.get("tool_id"), "args": proposal.get("args")} if proposal else None,
         "second_opinion": {key: (turn.get("second_opinion") or {}).get(key) for key in ("provider", "model", "state", "verdict", "reason")} if turn.get("second_opinion") else None,
-        "review": turn.get("review"),
+        "review": turn.get("review"), "answered_by": turn.get("answered_by"),
         "approved_by": None, "note": "Chat: read-only checks only; any fix waits for a person's approval.",
     })
 

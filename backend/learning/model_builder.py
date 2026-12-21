@@ -20,7 +20,7 @@ import httpx
 from ..config import MODELS_DIR
 from ..llm.brain import BRAIN_PRINCIPLES
 from ..llm.catalog import selected_model
-from . import store
+from . import cloud_answers, store
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +167,8 @@ def build(reason="manual"):
         (LEARNED_DIR / "Modelfile").write_text(_modelfile(base, system, version), encoding="utf-8")
         (LEARNED_DIR / "knowledge.json").write_text(json.dumps({"lessons": learned, "stats": store.stats()}, indent=2), encoding="utf-8")
         (LEARNED_DIR / "training_data.jsonl").write_text(export_training_data(cases), encoding="utf-8")
+        # Answers the backup AI gave while Ollama was down (Groq only; see cloud_answers.py), for a later fine-tune.
+        (LEARNED_DIR / "backup_ai_answers.jsonl").write_text(cloud_answers.export_jsonl(), encoding="utf-8")
 
         host = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
         body = {"model": learned_model_name(), "from": base, "system": system, "messages": [], "parameters": {"temperature": 0.2, "num_ctx": 8192}, "stream": False}

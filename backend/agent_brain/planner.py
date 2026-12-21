@@ -985,8 +985,8 @@ async def _second_opinion(session_id, target, issue, report, found, evidence, pl
     the same evidence. When it disagrees, `revise` has the local AI write the diagnosis once more with Gemini's points,
     and Gemini checks that one. The local AI's answer is always the one shown; Gemini never gates or runs a fix.
     Returns (report, found) to show."""
-    if not report.get("ai") or not await asyncio.to_thread(ai_verifier.enabled):
-        return report, found
+    if not report.get("ai") or report["ai"].get("provider") == "gemini" or not await asyncio.to_thread(ai_verifier.enabled):
+        return report, found  # off, or Gemini wrote this diagnosis itself (as the backup AI): it does not review its own answer
     _think(session_id, "Asking Gemini to check this diagnosis (device names are masked).")
     _publish_status(session_id, "running", "Gemini is checking the diagnosis")
     names, specialist_id = (target.label, target.device_id), (report.get("specialist") or {}).get("id")
@@ -1105,7 +1105,9 @@ async def _ai_report(session_id, target, issue, playbook, evidence, found, mode,
         return _ai_fallback(found, issue, target, playbook, fallback_note(error)), similar, found
     raw, truncated = parse_reply(reply["content"])
     reasoning = reply.get("thinking") or ""
-    ai = {"provider": provider_name, "model": reply.get("model"), "thinking": bool(reply.get("thought")), "thinking_requested": thinking,
+    # A backup AI (Groq or Gemini, while Ollama is unavailable) names itself in the reply.
+    ai = {"provider": reply.get("provider") or provider_name, "backup_for": reply.get("backup_for"), "model": reply.get("model"),
+          "thinking": bool(reply.get("thought")), "thinking_requested": thinking,
           "thinking_chars": len(reasoning), "handoff": False, "schema": bool(reply.get("schema")), "truncated": truncated,
           "usage": reply.get("usage"), "prompt_hash": decision_log.prompt_hash(report_messages)}
     if not raw.get("root_cause") and reasoning:

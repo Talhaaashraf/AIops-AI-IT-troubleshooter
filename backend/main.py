@@ -33,9 +33,10 @@ from .agent_brain.planner import apply_fix, decide_solution, default_mode, diagn
 from .agent_brain.playbooks import get_playbook, public_playbooks
 from .agent_brain import specialists
 from . import chat_agent
-from .learning import model_builder
+from .learning import cloud_answers, model_builder
 from .learning import store as learning_store
 from .llm import catalog as llm_catalog
+from .llm import answering_provider as llm_answering
 from .llm import get_provider as get_llm_provider
 from .ai_technician import AIModelUnavailableError, AIUnavailableError, ai_status, chat, diagnose, diagnose_logs, explain_threats, is_ai_available, normalize_chat_history, review_leftovers, threat_chat
 from .alert_store import add_alert, get_alerts
@@ -232,6 +233,7 @@ def _record_ai(kind, device_id, think, payload, used_ai=True):
     decision_log.record(kind, device_id or LOCAL_DEVICE_ID, {
         "device": _ai_label(device_id or LOCAL_DEVICE_ID), "device_id": device_id or LOCAL_DEVICE_ID,
         "model": getattr(get_llm_provider(), "model", None) if used_ai else None, "thinking": bool(think) and used_ai,
+        "answered_by": llm_answering(get_llm_provider()) if used_ai else None,
         "source": "ai" if used_ai else "rules", "approved_by": None, **payload,
     })
 
@@ -1150,7 +1152,7 @@ def threat_explain(device_id: str, payload: dict):
     if not result["summary"]:
         result = {**threat_rules.rules_explanation(analysis), "source": "rules", "note": "The AI gave no usable answer"}
     _record_ai("threat_analysis", target.device_id, think, {"summary": result["summary"], "priorities": result["priorities"], "steps": result["next_steps"]})
-    if result.get("source") == "ai":
+    if result.get("source") == "ai" and result.get("answered_by") != "gemini":  # Gemini does not review its own answer
         result = _reviewed_threat_explanation(target, analysis, think, result)
     return result
 
@@ -2214,7 +2216,8 @@ def troubleshoot_feedback(session_id: str, payload: dict):
 @app.get("/api/learning/stats")
 def learning_stats():
     from . import ai_verifier
-    return {**learning_store.stats(), "second_opinion": ai_verifier.agreement_stats(), "model": model_builder.version_info(), "rebuild_every": model_builder.rebuild_every(), "learned_model_name": model_builder.learned_model_name(), "base_model": model_builder.base_model_name()}
+    return {**learning_store.stats(), "second_opinion": ai_verifier.agreement_stats(), "model": model_builder.version_info(), "rebuild_every": model_builder.rebuild_every(), "learned_model_name": model_builder.learned_model_name(), "base_model": model_builder.base_model_name(),
+            "backup_answers": cloud_answers.stats()}
 
 
 @app.get("/api/learning/cases")
@@ -2238,3 +2241,11 @@ async def learning_rebuild():
 def learning_dataset():
     data = model_builder.export_training_data(learning_store.list_cases(5000))
     return Response(data, media_type="application/jsonl", headers={"Content-Disposition": 'attachment; filename="sentinel_training_data.jsonl"'})
+
+
+@app.get("/api/learning/backup-dataset", include_in_schema=False)
+def learning_backup_dataset(include_gemini: bool = False):
+    """Answers the backup AI (Groq, Gemini) gave while Ollama was unavailable, masked, as chat JSONL for a fine-tune.
+    Gemini's answers are left out unless asked: Gemini's terms restrict using its output to build other models."""
+    data = cloud_answers.export_jsonl(include_gemini=include_gemini)
+    return Response(data, media_type="application/jsonl", headers={"Content-Disposition": 'attachment; filename="aiops_backup_ai_answers.jsonl"'})
