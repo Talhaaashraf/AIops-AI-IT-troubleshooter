@@ -75,6 +75,13 @@ def test_bad_key_edits_are_refused(payload, message):
     assert [item["key"] for item in vault.get_all("virustotal")] == [KEY1]
 
 
+def test_new_gemini_key_format_is_accepted():
+    """Google AI Studio's newer keys start with "AQ." (a dot), not "AIza"."""
+    new_style = "AQ." + "Ab8RN6" + "x" * 44
+    assert intel.KEY_PATTERN.fullmatch(new_style)
+    assert not intel.KEY_PATTERN.fullmatch("AQ.key with spaces" + "x" * 30)
+
+
 def test_at_most_five_keys():
     enable(KEY2, KEY3, "4" * 64, "5" * 64)
     with pytest.raises(HTTPException, match="At most 5"):

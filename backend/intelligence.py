@@ -15,7 +15,7 @@ from .auth import auth_enabled, has_valid_session
 from . import security_store as store
 from . import intelligence_secrets as vault
 
-PROVIDERS = {"virustotal": "https://www.virustotal.com/api/v3", "hybrid_analysis": "https://www.hybrid-analysis.com/api/v2"}
+PROVIDERS = {"virustotal": "https://www.virustotal.com/api/v3", "hybrid_analysis": "https://hybrid-analysis.com/api/v2"}  # www. now answers 301 to here
 # Second-opinion AI: same keys, permission and budget handling, but it never looks up files or receives samples.
 VERIFIERS = {"gemini": "https://generativelanguage.googleapis.com/v1beta"}
 ENDPOINTS = {**PROVIDERS, **VERIFIERS}
@@ -63,7 +63,8 @@ def allowed(provider):
     return bool(rules["enabled"] and rules["business_authorized"] and vault.get(provider))
 
 
-KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,256}")
+# "." too: Google AI Studio now issues Gemini keys in the "AQ.…" format instead of "AIza…".
+KEY_PATTERN = re.compile(r"[A-Za-z0-9_.-]{32,256}")
 
 
 def _keys(provider, rules):

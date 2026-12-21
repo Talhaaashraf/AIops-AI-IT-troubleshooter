@@ -20,10 +20,11 @@ services:
     restart: unless-stopped
     environment:
       OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
-      # CPU-friendly settings: one request at a time gets all cores and the smallest KV cache,
-      # flash attention cuts memory per token, and only one model stays loaded.
+      # CPU-friendly settings: one request at a time gets all cores and the smallest KV cache, and
+      # flash attention cuts memory per token. Two models stay loaded: the chat model and the small
+      # embedding model for meaning search (about 0.6 GB), so recalling past cases never unloads the chat model.
       OLLAMA_NUM_PARALLEL: 1
-      OLLAMA_MAX_LOADED_MODELS: 1
+      OLLAMA_MAX_LOADED_MODELS: 2
       OLLAMA_FLASH_ATTENTION: 1
       # 8-bit KV cache (needs flash attention): half the context memory, so an 8B model fits
       # a laptop's Docker VM with room to spare, with negligible quality loss.
@@ -46,6 +47,8 @@ services:
     environment:
       OLLAMA_HOST: http://ollama:11434
       BASE_MODEL: ${OLLAMA_MODEL:-qwen3:4b}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-qwen3-embedding:0.6b}
+      VECTOR_SEARCH: ${VECTOR_SEARCH:-on}
     volumes:
       - ./models:/models:ro
     entrypoint: ["/bin/sh", "-c"]
@@ -61,6 +64,14 @@ services:
         else
           echo "No migrated folder $$dir; pulling $$BASE_MODEL from the internet"
           ollama pull "$$BASE_MODEL"
+        fi
+        # Meaning search for past cases. Optional: without it, recall uses the keyword match, so a failed pull
+        # (offline install) never stops the app from starting.
+        case "$$VECTOR_SEARCH" in off|false|0|no) exit 0 ;; esac
+        if ollama show "$$EMBEDDING_MODEL" >/dev/null 2>&1; then
+          echo "$$EMBEDDING_MODEL already loaded"
+        else
+          ollama pull "$$EMBEDDING_MODEL" || echo "Could not pull $$EMBEDDING_MODEL; past cases are recalled by keywords only"
         fi
 
   sentinel:

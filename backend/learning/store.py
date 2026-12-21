@@ -167,8 +167,11 @@ def is_trusted(case):
 
 
 def find_similar(issue, os_type=None, limit=3, trusted_only=True, playbook_id=None):
-    """Recall relevant device cases from the same OS and playbook using weighted cosine similarity."""
+    """Recall relevant device cases from the same OS and playbook. Hybrid: the keyword match (weighted cosine over
+    words) plus, when the local embedding model is there, the meaning match (vectors.py). A case counts when either
+    is close enough; ranking blends both. Without embeddings this is the keyword match alone, as before."""
     from ..agent_brain.playbooks import match_playbook
+    from . import vectors
 
     playbook_id = playbook_id or (match_playbook(issue) or {}).get("id")
     def matches(case):
@@ -181,7 +184,8 @@ def find_similar(issue, os_type=None, limit=3, trusted_only=True, playbook_id=No
     if not cases:
         return []
     query = set(tokenize(issue))
-    if not query:
+    meaning = vectors.similarities(issue, cases)
+    if not query and not meaning:
         return []
     # A previous model's cause must not make an unrelated complaint look relevant.
     documents = [set(tokenize(case["issue"])) for case in cases]
@@ -190,17 +194,25 @@ def find_similar(issue, os_type=None, limit=3, trusted_only=True, playbook_id=No
     weights = {token: math.log(1 + total / (1 + document_frequency[token])) + 1
                for token in query | set(document_frequency)}
     query_norm = math.sqrt(sum(weights[token] ** 2 for token in query))
+    meaning_floor = vectors.min_similarity()
     scored = []
     for case, document in zip(cases, documents):
         overlap = query & document
-        if not overlap:
+        keyword = 0.0
+        if overlap:
+            document_norm = math.sqrt(sum(weights[token] ** 2 for token in document))
+            keyword = sum(weights[token] ** 2 for token in overlap) / (query_norm * document_norm)
+        similar_meaning = meaning.get(case["session_id"])
+        by_words, by_meaning = keyword >= MIN_SIMILARITY, similar_meaning is not None and similar_meaning >= meaning_floor
+        if not (by_words or by_meaning):
             continue
-        document_norm = math.sqrt(sum(weights[token] ** 2 for token in document))
-        score = sum(weights[token] ** 2 for token in overlap) / (query_norm * document_norm)
-        if score >= MIN_SIMILARITY:
-            scored.append((score, case))
+        score = keyword if similar_meaning is None else (keyword + similar_meaning) / 2
+        match = "words and meaning" if by_words and by_meaning else "words" if by_words else "meaning"
+        scored.append((score, case, match, keyword, similar_meaning))
     scored.sort(key=lambda item: item[0], reverse=True)
-    return [dict(case, similarity=round(score, 3)) for score, case in scored[:limit]]
+    return [dict(case, similarity=round(score, 3), match=match, keyword_score=round(keyword, 3),
+                 meaning_score=None if similar_meaning is None else round(similar_meaning, 3))
+            for score, case, match, keyword, similar_meaning in scored[:limit]]
 
 
 def fix_success_stats(cases):

@@ -337,6 +337,8 @@ select.field-input { cursor: pointer; }
 .playbook-chip { padding: 7px 13px; border: 1px solid var(--line-strong); border-radius: 999px; color: var(--muted); background: var(--surface); font-size: .82rem; transition: all .15s; }
 .playbook-chip:hover { color: var(--text); border-color: var(--accent); }
 .playbook-chip.active { color: #fff; background: linear-gradient(135deg, var(--accent), var(--accent-2)); border-color: transparent; }
+.playbook-chip.active::before { content: "\2713  "; }
+.playbook-chip:disabled { opacity: .45; cursor: not-allowed; }
 .ts-actions { display: flex; align-items: center; gap: 14px; margin-top: 20px; }
 .ts-history-list { display: grid; gap: 8px; max-height: 430px; overflow: auto; }
 .ts-history-item { display: grid; gap: 4px; justify-items: start; padding: 11px 12px; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text); background: var(--surface-2); text-align: left; }

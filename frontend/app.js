@@ -2468,7 +2468,7 @@ const STATUS_TONES = { resolved: 'ok', diagnosed: 'ok', unresolved: 'critical', 
 let tsSocket = null;
 let tsPollTimer = null;
 let tsSessionId = null;
-let tsPlaybookId = null;
+let tsPlaybookIds = [];
 let tsPlaybooks = [];
 let tsRefreshPending = false;
 const tsFeedback = {};
@@ -2500,7 +2500,7 @@ async function loadTroubleshoot() {
     } catch (_error) {
       tsPlaybooks = [];
     }
-    $('ts-playbooks').innerHTML = tsPlaybooks.map((playbook) => `<button class="playbook-chip" data-playbook="${escapeHtml(playbook.id)}">${escapeHtml(playbook.title)}</button>`).join('');
+    $('ts-playbooks').innerHTML = tsPlaybooks.map((playbook) => `<button type="button" class="playbook-chip" aria-pressed="false" data-playbook="${escapeHtml(playbook.id)}">${escapeHtml(playbook.title)}</button>`).join('');
   }
 }
 
@@ -2575,13 +2575,31 @@ async function loadTroubleshootHistory() {
   }
 }
 
+// Several common problems can be picked for one diagnosis; the checks of all of them run together.
+const TS_MAX_PLAYBOOKS = 3;
+// The issue text the picked problems wrote, so picking another one replaces it but never a person's own words.
+let tsAutoIssue = '';
+
 function selectPlaybook(playbookId) {
-  const playbook = tsPlaybooks.find((item) => item.id === playbookId);
-  if (!playbook) return;
-  const same = tsPlaybookId === playbookId;
-  tsPlaybookId = same ? null : playbookId;
-  document.querySelectorAll('.playbook-chip').forEach((chip) => chip.classList.toggle('active', chip.dataset.playbook === tsPlaybookId));
-  if (!same) $('ts-issue').value = playbook.issue;
+  if (!tsPlaybooks.some((item) => item.id === playbookId)) return;
+  if (tsPlaybookIds.includes(playbookId)) {
+    tsPlaybookIds = tsPlaybookIds.filter((id) => id !== playbookId);
+  } else if (tsPlaybookIds.length < TS_MAX_PLAYBOOKS) {
+    tsPlaybookIds = [...tsPlaybookIds, playbookId];
+  }
+  const full = tsPlaybookIds.length >= TS_MAX_PLAYBOOKS;
+  document.querySelectorAll('.playbook-chip').forEach((chip) => {
+    const on = tsPlaybookIds.includes(chip.dataset.playbook);
+    chip.classList.toggle('active', on);
+    chip.setAttribute('aria-pressed', String(on));
+    chip.disabled = full && !on;
+  });
+  setText('ts-playbooks-hint', tsPlaybookIds.length ? `${tsPlaybookIds.length} of ${TS_MAX_PLAYBOOKS} picked: all are checked in one diagnosis` : `pick up to ${TS_MAX_PLAYBOOKS}`);
+  const box = $('ts-issue');
+  if (!box.value.trim() || box.value === tsAutoIssue) {
+    tsAutoIssue = tsPlaybookIds.map((id) => tsPlaybooks.find((item) => item.id === id).issue).join(' ');
+    box.value = tsAutoIssue;
+  }
 }
 
 async function startTroubleshoot() {
@@ -2602,7 +2620,7 @@ async function startTroubleshoot() {
     const response = await fetch('/api/troubleshoot', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ issue, device_ids: deviceIds, playbook_id: tsPlaybookId, mode: tsMode }),
+      body: JSON.stringify({ issue, device_ids: deviceIds, playbook_ids: tsPlaybookIds, mode: tsMode }),
     });
     const data = await readJson(response);
     tsStarted = (data.sessions || [data]).map((item) => ({ session_id: item.session_id, device: item.device, status: item.status }));
@@ -3015,6 +3033,10 @@ async function loadLearning() {
 
     renderAgreement(stats.second_opinion);
     renderBackupAnswers(stats.backup_answers);
+    const vector = stats.vector_search || {};
+    setText('learn-vector', !vector.enabled ? 'Meaning search is off (VECTOR_SEARCH=off): past cases are matched by words.'
+      : vector.available ? `Meaning search on (${vector.model}): ${vector.embedded_cases} case(s) indexed.`
+        : `Meaning search waiting: ${vector.last_error || 'the embedding model is not ready'}. Past cases are matched by words meanwhile.`);
     $('learn-lessons').innerHTML = (lessons.lessons || []).map((line) => `<li>${escapeHtml(line.replace(/^- /, ''))}</li>`).join('')
       || '<li class="soft-label">No lessons yet. Resolve a few issues and give feedback.</li>';
     $('learn-top-fixes').innerHTML = (stats.top_fixes || []).map((fix) => `<tr><td>${escapeHtml(toolLabel(fix.tool_id))}</td><td>${fix.resolved} / ${fix.attempts}</td><td>${Math.round(fix.rate * 100)}%</td></tr>`).join('')

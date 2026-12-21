@@ -82,7 +82,12 @@ GENERAL = {
 
 
 def route(playbook):
-    """The specialist that owns this playbook, or the general technician."""
+    """The specialist that owns this playbook, or the general technician. Several problems picked together go to
+    their specialist only when one specialist owns them all."""
+    members = (playbook or {}).get("members")
+    if members:
+        owners = {route(member)["id"] for member in members}
+        return route(members[0]) if len(owners) == 1 else GENERAL
     playbook_id = (playbook or {}).get("id")
     return next((item for item in SPECIALISTS.values() if playbook_id in item["playbooks"]), GENERAL)
 

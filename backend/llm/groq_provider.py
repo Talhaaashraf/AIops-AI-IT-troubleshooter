@@ -17,6 +17,23 @@ logger = logging.getLogger(__name__)
 
 RATE_LIMIT_REST_SECONDS = 60
 INVALID_KEY_REST_SECONDS = 3600
+# A reasoning model (gpt-oss) needs room to think and then write the whole JSON report.
+JSON_MIN_TOKENS = 2048
+MODEL_ERROR_CODES = {"model_not_found", "model_decommissioned", "model_terminated"}
+
+
+def _error_code(error):
+    """Groq's error code ("json_validate_failed", "model_not_found", ...) from an API error, or None."""
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        inner = body.get("error") if isinstance(body.get("error"), dict) else body
+        if inner.get("code"):
+            return str(inner["code"])
+    text = str(error)
+    for code in ("json_validate_failed", *MODEL_ERROR_CODES):
+        if code in text:
+            return code
+    return None
 
 
 def groq_keys():
@@ -121,23 +138,41 @@ class GroqProvider:
 
     def chat(self, messages, tools=None, json_mode=False, temperature=None, max_tokens=None, timeout=None, think=None, on_delta=None):  # noqa: ARG002 - same signature as Ollama
         kwargs = {"model": self.model, "messages": self._to_openai(messages), "temperature": 0.2 if temperature is None else temperature}
+        reasoning = "gpt-oss" in self.model
+        if reasoning:
+            # Its thinking counts against the token limit; at the default (medium) effort a JSON report ran out of
+            # tokens before any JSON was written (json_validate_failed).
+            kwargs["reasoning_effort"] = "medium" if think else "low"
         if max_tokens:
-            kwargs["max_tokens"] = int(max_tokens)
+            kwargs["max_tokens"] = max(int(max_tokens), JSON_MIN_TOKENS) if json_mode and reasoning else int(max_tokens)
         if tools:
             kwargs["tools"] = tools
         elif json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        if timeout:
+            kwargs["timeout"] = timeout
         try:
-            if timeout:
-                kwargs["timeout"] = timeout
-            response = self._create(kwargs)
+            try:
+                response = self._create(kwargs)
+            except Exception as error:
+                if "response_format" not in kwargs or _error_code(error) != "json_validate_failed":
+                    raise
+                # JSON mode gave up; the prompt still asks for JSON and callers parse leniently, so ask once more without it.
+                logger.warning("Groq JSON mode failed for %s; retrying once without it", self.model)
+                kwargs.pop("response_format")
+                if "max_tokens" in kwargs:
+                    kwargs["max_tokens"] *= 2
+                response = self._create(kwargs)
         except LLMUnavailableError:
             raise
         except Exception as error:
             status_code = getattr(error, "status_code", None)
-            if type(error).__name__ == "NotFoundError" or (status_code is not None and 400 <= status_code < 500):
+            if type(error).__name__ == "NotFoundError" or status_code == 404 or _error_code(error) in MODEL_ERROR_CODES:
                 logger.exception("Groq rejected model %s", self.model)
                 raise LLMModelError("AI model unavailable, please check GROQ_MODEL in .env") from error
+            if status_code is not None and 400 <= status_code < 500:
+                logger.exception("Groq refused the request for model %s", self.model)
+                raise LLMUnavailableError(f"Groq could not answer this request ({_error_code(error) or status_code})") from error
             logger.exception("Groq request failed for model %s", self.model)
             raise LLMUnavailableError("AI technician is temporarily unavailable") from error
         message = response.choices[0].message

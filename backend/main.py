@@ -30,11 +30,12 @@ from .agent_brain import findings as rule_findings
 from .agent_brain import session_store
 from .agent_brain.executor import LOCAL_DEVICE_ID, execute, resolve_target
 from .agent_brain.planner import apply_fix, decide_solution, default_mode, diagnosis_thinking, live_phase, normalize_mode, record_late_fix_result, run_diagnosis
-from .agent_brain.playbooks import get_playbook, public_playbooks
+from .agent_brain.playbooks import get_playbook, playbook_ids, public_playbooks
 from .agent_brain import specialists
 from . import chat_agent
 from .learning import cloud_answers, model_builder
 from .learning import store as learning_store
+from .learning import vectors as learning_vectors
 from .llm import catalog as llm_catalog
 from .llm import answering_provider as llm_answering
 from .llm import get_provider as get_llm_provider
@@ -1869,7 +1870,9 @@ async def start_troubleshoot(payload: dict):
     """Diagnose one or two devices for the same issue: one session each. At most MAX_CONCURRENT_DIAGNOSES run at
     once across the server; the others wait in line (backend/workers.py:diagnosis_slots)."""
     issue = str(payload.get("issue", "")).strip()[:1000]
-    playbook_id = str(payload.get("playbook_id") or "").strip() or None
+    # One common problem (playbook_id) or several picked together (playbook_ids, at most 3): stored "+"-joined.
+    picked = payload.get("playbook_ids") if isinstance(payload.get("playbook_ids"), list) else payload.get("playbook_id")
+    playbook_id = "+".join(playbook_ids(picked)) or None
     if not issue:
         raise HTTPException(status_code=400, detail="Describe the issue first")
     targets = []
@@ -2217,7 +2220,7 @@ def troubleshoot_feedback(session_id: str, payload: dict):
 def learning_stats():
     from . import ai_verifier
     return {**learning_store.stats(), "second_opinion": ai_verifier.agreement_stats(), "model": model_builder.version_info(), "rebuild_every": model_builder.rebuild_every(), "learned_model_name": model_builder.learned_model_name(), "base_model": model_builder.base_model_name(),
-            "backup_answers": cloud_answers.stats()}
+            "backup_answers": cloud_answers.stats(), "vector_search": learning_vectors.stats()}
 
 
 @app.get("/api/learning/cases")

@@ -114,7 +114,9 @@ RELATED_FINDINGS = {
 
 def is_related(finding, playbook):
     """Can this finding explain the playbook's complaint? Without a specific complaint (no playbook, a check-up)
-    every finding counts."""
+    every finding counts. With several problems picked, a finding that explains any one of them counts."""
+    if _members(playbook):
+        return any(is_related(finding, member) for member in _members(playbook))
     prefixes = RELATED_FINDINGS.get((playbook or {}).get("id"))
     if prefixes is None:
         return True
@@ -126,13 +128,24 @@ def is_related(finding, playbook):
 
 
 def is_complaint(playbook):
-    """A specific complaint whose evidence can confirm or rule it out (not a check-up)."""
+    """A specific complaint whose evidence can confirm or rule it out (not a check-up). Several problems picked
+    together are complaints only when each one is."""
+    if _members(playbook):
+        return all(is_complaint(member) for member in _members(playbook))
     return (playbook or {}).get("id") in RELATED_FINDINGS
+
+
+def relevant_fixes(playbook):
+    """The fix tools that fit the problem(s) picked, or None when any fix may fit (no playbook, a check-up)."""
+    if _members(playbook):
+        lists = [RELEVANT_FIXES.get(member["id"]) for member in _members(playbook)]
+        return None if not all(lists) else set().union(*lists)
+    return RELEVANT_FIXES.get((playbook or {}).get("id"))
 
 
 def filter_relevant_fixes(fixes, playbook):
     """Drop fixes unrelated to the matched playbook (learned fixes are always kept)."""
-    allowed = RELEVANT_FIXES.get((playbook or {}).get("id"))
+    allowed = relevant_fixes(playbook)
     if not allowed:
         return fixes
     return [fix for fix in fixes if fix["tool_id"] in allowed or fix.get("learned")]
@@ -142,8 +155,33 @@ def public_playbooks():
     return [{"id": item["id"], "title": item["title"], "issue": item["issue"]} for item in PLAYBOOKS]
 
 
+# Several common problems can be picked for one diagnosis. Their ids are joined with "+" ("printer+no_internet"),
+# which is what the session and the learned cases store; the checks of all of them run in one diagnosis.
+MAX_COMBINED = 3
+COMBINED_SEPARATOR = "+"
+
+
+def playbook_ids(value):
+    """Known playbook ids from a list or a "+"-joined string, in the order picked, without duplicates, at most
+    MAX_COMBINED. Unknown ids are dropped."""
+    parts = value if isinstance(value, list) else str(value or "").split(COMBINED_SEPARATOR)
+    known = {item["id"] for item in PLAYBOOKS}
+    return [part for part in dict.fromkeys(str(part).strip() for part in parts) if part in known][:MAX_COMBINED]
+
+
 def get_playbook(playbook_id):
-    return next((item for item in PLAYBOOKS if item["id"] == playbook_id), None)
+    """One playbook, or the combination of the ones picked together (None when none is known)."""
+    members = [next(item for item in PLAYBOOKS if item["id"] == part) for part in playbook_ids(playbook_id)]
+    if len(members) <= 1:
+        return members[0] if members else None
+    return {"id": COMBINED_SEPARATOR.join(item["id"] for item in members), "title": " + ".join(item["title"] for item in members),
+            "issue": " ".join(item["issue"] for item in members), "tools": [tool for item in members for tool in item["tools"]],
+            "keywords": [], "members": members}
+
+
+def _members(playbook):
+    """The playbooks inside a combination ([] for a single playbook or none)."""
+    return (playbook or {}).get("members") or []
 
 
 # Words that describe how something misbehaves rather than what: they help, but weigh less than a subject
@@ -292,7 +330,16 @@ def _for_os(tips, os_type):
 
 
 def playbook_tips(playbook, os_type=None, evidence=()):
-    """The playbook's manual tips for this OS, then general ones. Network tips depend on what the checks saw."""
+    """The playbook's manual tips for this OS, then general ones. Network tips depend on what the checks saw.
+    For several problems picked together: each one's tips, in the order picked."""
+    if _members(playbook):
+        tips, seen = [], set()
+        specific = [tip for member in _members(playbook) for tip in playbook_tips(member, os_type, evidence) if tip not in GENERIC_TIPS]
+        for tip in specific + _for_os(GENERIC_TIPS, os_type):
+            if tip["title"] not in seen:
+                seen.add(tip["title"])
+                tips.append(tip)
+        return tips
     tips = PLAYBOOK_TIPS.get((playbook or {}).get("id"), [])
     if (playbook or {}).get("id") in ("no_internet", "wifi_drops"):
         stages = next(((result.get("data") or {}) for tool_id, _args, result in evidence if tool_id == "check_internet" and result.get("ok")), {})

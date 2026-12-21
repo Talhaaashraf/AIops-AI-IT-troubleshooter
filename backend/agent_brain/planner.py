@@ -45,7 +45,7 @@ from ..server_identity import is_container_target, server_device
 from ..workers import ai_gate, diagnosis_limit, diagnosis_slots, run_ai
 from . import events, findings, knowledge, session_store, specialists
 from .executor import execute, resolve_target
-from .playbooks import RELEVANT_FIXES, baseline_phases, filter_relevant_fixes, get_playbook, is_complaint, match_playbook, playbook_tips
+from .playbooks import baseline_phases, filter_relevant_fixes, get_playbook, is_complaint, match_playbook, playbook_tips, relevant_fixes
 
 logger = logging.getLogger(__name__)
 
@@ -1051,7 +1051,9 @@ async def _ai_report(session_id, target, issue, playbook, evidence, found, mode,
     alert_lines = "\n".join(f"- [{alert['severity']}] {alert['category']}: {alert['description']}" for alert in alerts) or "- none"
     similar = await asyncio.to_thread(learning_store.find_similar, issue, target.os_type, 3, playbook_id=(playbook or {}).get("id"))
     if similar:
-        _think(session_id, f"Memory: found {len(similar)} similar ticket(s) solved before; using them as hints.")
+        by_meaning = sum(1 for case in similar if case.get("match") == "meaning")
+        _think(session_id, f"Memory: found {len(similar)} similar ticket(s) solved before; using them as hints."
+                           + (f" {by_meaning} matched by meaning, not by the same words." if by_meaning else ""))
     past_cases = _past_cases_block(similar)
     numbered = findings.numbered(found, playbook)
     found_block = findings.findings_block(found, playbook)
@@ -1075,7 +1077,7 @@ async def _ai_report(session_id, target, issue, playbook, evidence, found, mode,
             _record_findings(session_id, found)
             numbered, found_block = findings.numbered(found, playbook), findings.findings_block(found, playbook)
 
-    only = RELEVANT_FIXES.get((playbook or {}).get("id")) if mode == "fast" else None
+    only = relevant_fixes(playbook) if mode == "fast" else None
     tools = catalog_tools(target.os_type, only)
     evidence_text = evidence_digest(evidence) if mode == "fast" else device_profile(evidence) + "\n" + _evidence_block(evidence, REPORT_EVIDENCE_CHARS)
     recent = _recent_alert_lines(alerts)

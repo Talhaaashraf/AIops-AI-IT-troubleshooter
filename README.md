@@ -109,6 +109,7 @@ Optional per-device limits in the agent's `agent_config.json`:
   | `qwen2.5:3b` | 1.9 GB | 3 GB | Qwen Research, no commercial use | about 1-1.5 min |
 
 - **`aiops-brain`.** At startup AIops builds its own model on top of the selected one with troubleshooting principles: evidence first, suggest only, 3-4 solutions, and honest uncertainty. Relevant trusted tickets are retrieved separately for the same OS and playbook; old tickets are not embedded as global examples. This does not retrain the model's weights. The Learning tab exports a dataset for possible future fine-tuning. See [docs/05-self-improving-model.md](docs/05-self-improving-model.md).
+- **Meaning search for past cases (sqlite-vec).** Similar past tickets are found by words and by meaning, so "net nahi chal raha" can recall a solved "No internet connection" case. Each complaint gets an embedding from a small local model in the same Ollama (`EMBEDDING_MODEL`, default `qwen3-embedding:0.6b`, multilingual, about 0.6 GB; `model-init` pulls it). Embeddings live in the existing SQLite database (table `case_embeddings`) and are compared with the sqlite-vec extension: no new server, and nothing leaves the server. The same OS and playbook filters apply. A case counts when its words match as before, or its meaning is at least `VECTOR_MIN_SIMILARITY` (default 0.80; tune it per model). When the embedding model or Ollama is missing, recall uses the keyword match alone. The Learning tab shows the state. Ollama keeps two models loaded (`OLLAMA_MAX_LOADED_MODELS=2`), so recall never unloads the chat model.
 - **Specialist agents.** Each diagnosis is handed to one specialist, chosen by rules from the matched problem type, never by the model:
 
   | Specialist | Problem types | Deep-mode checks it may run |
@@ -192,6 +193,9 @@ Optional per-device limits in the agent's `agent_config.json`:
 | `OLLAMA_THINK` | `false` | Thinking for calls that do not choose for themselves |
 | `GROQ_API_KEY`, `GROQ_MODEL` | none | Optional cloud provider, and the first backup while Ollama is down |
 | `LLM_FALLBACK` | `groq,gemini` | Backup AI order while Ollama is unavailable; `off` turns the backup off |
+| `VECTOR_SEARCH` | `on` | Meaning search for past cases (sqlite-vec); `off` = keyword match only |
+| `EMBEDDING_MODEL` | `qwen3-embedding:0.6b` | Local Ollama embedding model for meaning search |
+| `VECTOR_MIN_SIMILARITY` | `0.80` | How close in meaning a past complaint must be to count on its own (0.5-0.99) |
 | `GROQ_API_KEYS` | empty | More Groq keys, comma-separated; a rate-limited or rejected key rests and the next one answers |
 | `DIAGNOSIS_MODE` | `fast` | Default speed: `instant`, `fast` or `deep` |
 | `DIAGNOSIS_THINKING` | `true` | Deep thinking for diagnosis reports in deep mode (fast mode answers directly) |

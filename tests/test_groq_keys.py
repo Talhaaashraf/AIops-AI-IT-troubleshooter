@@ -75,6 +75,44 @@ def test_every_key_limited_says_so(groq, monkeypatch):
     assert used == ["gsk_a", "gsk_b"]
 
 
+class JsonFailure(Exception):
+    status_code = 400
+    body = {"error": {"code": "json_validate_failed", "message": "Failed to validate JSON"}}
+
+
+def test_json_report_retries_without_json_mode_and_thinks_low(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_a")
+    provider, calls = GroqProvider(), []
+
+    def create(**kwargs):
+        calls.append(dict(kwargs))
+        if "response_format" in kwargs:
+            raise JsonFailure()
+        return answer('{"summary": "ok"}')
+
+    monkeypatch.setattr(provider, "_client", lambda key: types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
+    reply = provider.chat([{"role": "user", "content": "report"}], json_mode=True, max_tokens=900)
+    assert reply["content"] == '{"summary": "ok"}'
+    assert calls[0]["reasoning_effort"] == "low" and calls[0]["max_tokens"] == 2048
+    assert "response_format" not in calls[1] and calls[1]["max_tokens"] == 4096
+
+
+def test_a_refused_request_is_not_called_a_model_problem(groq, monkeypatch):
+    from backend.llm import LLMModelError
+    provider, _used, results = groq
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_a")
+    error = Failure(400)
+    error.body = {"error": {"code": "context_length_exceeded"}}
+    results["gsk_a"] = error
+    with pytest.raises(LLMUnavailableError, match="context_length_exceeded") as caught:
+        provider.chat([{"role": "user", "content": "hi"}])
+    assert not isinstance(caught.value, LLMModelError)
+    missing = Failure(404)
+    results["gsk_a"] = missing
+    with pytest.raises(LLMModelError, match="GROQ_MODEL"):
+        provider.chat([{"role": "user", "content": "hi"}])
+
+
 def test_no_key_is_reported_clearly(groq):
     provider, _used, _results = groq
     assert provider.status()["available"] is False
