@@ -18,9 +18,16 @@ from . import intelligence_secrets as vault
 PROVIDERS = {"virustotal": "https://www.virustotal.com/api/v3", "hybrid_analysis": "https://hybrid-analysis.com/api/v2"}  # www. now answers 301 to here
 # Second-opinion AI: same keys, permission and budget handling, but it never looks up files or receives samples.
 VERIFIERS = {"gemini": "https://generativelanguage.googleapis.com/v1beta"}
-ENDPOINTS = {**PROVIDERS, **VERIFIERS}
+# Backup-AI accounts: Ollama's cloud models (a backup brain and a stand-in reviewer) and the Hugging Face Hub (model
+# downloads). Same encrypted keys, recorded permission and request budget; neither ever receives files.
+AI_ACCOUNTS = {"ollama_cloud": "https://ollama.com", "huggingface": "https://huggingface.co"}
+ENDPOINTS = {**PROVIDERS, **VERIFIERS, **AI_ACCOUNTS}
+NO_FILES = {**VERIFIERS, **AI_ACCOUNTS}
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 MODEL_PATTERN = re.compile(r"gemini-[a-z0-9][a-z0-9.\-]{0,60}")
+DEFAULT_OLLAMA_CLOUD_MODEL = "gpt-oss:120b"  # in Ollama's cloud list with tool calling and thinking (checked 2026-12-22)
+OLLAMA_MODEL_PATTERN = re.compile(r"[a-z0-9][a-z0-9._\-]{0,60}(?::[a-z0-9][a-z0-9._\-]{0,40})?")
+NO_CREDITS_REST_SECONDS = 3600  # after "no credits" (HTTP 402) a backup is skipped for an hour instead of failing every call
 _lock = threading.RLock()
 _lookup_locks = [threading.RLock() for _ in range(64)]
 
@@ -48,7 +55,26 @@ def policy(provider):
     if provider in VERIFIERS:
         # Gemini 3.8 Flash's free tier is reported at about 5 requests/minute and 20/day per project (check AI Studio).
         defaults.update(per_minute=5, per_day=20, model=DEFAULT_GEMINI_MODEL)
+    elif provider == "ollama_cloud":
+        # Paid usage: a cap protects the credits. A diagnosis is one to three calls.
+        defaults.update(per_minute=10, per_day=200, model=DEFAULT_OLLAMA_CLOUD_MODEL)
+    elif provider == "huggingface":
+        defaults.update(per_minute=20, per_day=500)
     return {**defaults, **store.state_get("provider:" + provider, {})}
+
+
+def model_id(provider):
+    """The model an AI account uses (the saved id, else its default)."""
+    rules = policy(provider)
+    return rules.get("model") or (DEFAULT_GEMINI_MODEL if provider in VERIFIERS else DEFAULT_OLLAMA_CLOUD_MODEL)
+
+
+def out_of_credits(provider):
+    """Seconds left before an account that answered "no credits" (HTTP 402) is tried again, else 0."""
+    connection = store.state_get("connection:" + provider, {})
+    if connection.get("state") != "no_credits":
+        return 0
+    return max(0, round(connection.get("checked_at", 0) + NO_CREDITS_REST_SECONDS - time.time()))
 
 
 def reputation_provider(provider):
@@ -128,14 +154,18 @@ def configure(provider, payload):
                 if type(payload[name]) is not bool:
                     raise HTTPException(400, f"{name} must be a boolean")
                 rules[name] = payload[name]
-        if provider in VERIFIERS:
-            if rules["upload_authorized"]:
-                raise HTTPException(400, "A second-opinion AI never receives files")
-            if "model" in payload:
-                model = str(payload["model"] or "").strip().lower() or DEFAULT_GEMINI_MODEL
-                if not MODEL_PATTERN.fullmatch(model):
-                    raise HTTPException(400, "Model must be a Gemini model id, for example gemini-3.8-flash")
-                rules["model"] = model
+        if provider in NO_FILES and rules["upload_authorized"]:
+            raise HTTPException(400, "An AI account never receives files")
+        if provider in VERIFIERS and "model" in payload:
+            model = str(payload["model"] or "").strip().lower() or DEFAULT_GEMINI_MODEL
+            if not MODEL_PATTERN.fullmatch(model):
+                raise HTTPException(400, "Model must be a Gemini model id, for example gemini-3.8-flash")
+            rules["model"] = model
+        if provider == "ollama_cloud" and "model" in payload:
+            model = str(payload["model"] or "").strip().lower() or DEFAULT_OLLAMA_CLOUD_MODEL
+            if not OLLAMA_MODEL_PATTERN.fullmatch(model):
+                raise HTTPException(400, "Model must be an Ollama cloud model id, for example gpt-oss:120b")
+            rules["model"] = model
         if rules["enabled"] and not rules["business_authorized"]:
             raise HTTPException(400, "Record provider permission for this business workflow before enabling it")
         for name, maximum in (("per_minute", 100), ("per_day", 100000)):
