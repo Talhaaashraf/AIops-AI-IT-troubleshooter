@@ -7,9 +7,14 @@ users, IP and MAC addresses and e-mail addresses are masked before anything leav
 Review loop: the local model is the brain, Gemini the reviewer. When Gemini disagrees (or partly agrees and names
 concerns), the local model reads Gemini's points and writes its answer once more from the same evidence, and Gemini
 checks that answer. The local model decides: the evidence wins over the reviewer. At most one revision per answer.
+
+Stand-ins: with the second opinion on, a backup AI reviews instead when Gemini cannot answer (busy, budget used up) or
+when Gemini wrote the answer itself as the backup brain. The reviewer is never the AI that wrote the answer.
+SECOND_OPINION_STANDINS (default "ollama_cloud,groq"; "off" turns stand-ins off) sets which ones and in what order.
 """
 import json
 import logging
+import os
 import re
 import secrets
 import time
@@ -21,6 +26,9 @@ from . import security_store as store
 
 logger = logging.getLogger(__name__)
 PROVIDER = "gemini"
+STANDINS = ("ollama_cloud", "groq")
+REVIEWER_NAMES = {"gemini": "Gemini", "ollama_cloud": "Ollama cloud", "groq": "Groq"}
+STANDIN_TIMEOUT_SECONDS = 90  # a review must not hold a diagnosis for a large cloud model's full answer time
 VERDICTS = ("agree", "partly", "disagree")
 MAX_PROMPT_CHARS = 20000
 NOTE = "Second opinion only. It never changes anything on a device."
@@ -89,11 +97,60 @@ def _generate(text, max_tokens=700, schema=True):
         raise ValueError("Gemini returned no answer (it may have been blocked by its safety filter)") from None
 
 
+def standins():
+    """Backup AIs that may review when Gemini cannot, in order (SECOND_OPINION_STANDINS)."""
+    value = os.getenv("SECOND_OPINION_STANDINS", ",".join(STANDINS)).strip().lower()
+    if value in ("", "off", "none", "false", "0", "no"):
+        return []
+    return [name for name in dict.fromkeys(item.strip() for item in value.split(",")) if name in STANDINS]
+
+
+def reviewers(answered_by=None):
+    """Who may review an answer, in order: Gemini (the reviewer the operator turned on), then the stand-ins.
+    Never the AI that wrote the answer."""
+    order = [] if answered_by == PROVIDER else [PROVIDER]
+    return order + [name for name in standins() if name != answered_by]
+
+
+def _standin(name):
+    """The shared backup object when the app uses the backup chain (keeps Groq's rate-limit state), else a new one."""
+    from .llm import get_provider
+    from .llm.backup import make_backup
+    try:
+        shared = getattr(type(get_provider()), "backup", None)
+        provider = shared(get_provider(), name) if callable(shared) else None
+    except Exception:
+        provider = None
+    return provider or make_backup(name)
+
+
+STANDIN_FORMAT = (' Reply with one JSON object only: {"verdict": "agree" | "partly" | "disagree", "confidence": 0.0-1.0, '
+                  '"reason": "one or two sentences", "concerns": ["..."]}.')
+
+
+class _NotSetUp(Exception):
+    """A stand-in that is not configured (no key or no permission): skipped quietly, not reported as a failure."""
+
+
+def _standin_review(name, prompt):
+    """(answer text, model) from a stand-in reviewer; raises _NotSetUp or LLMUnavailableError."""
+    from .llm.base import LLMUnavailableError
+    provider = _standin(name)
+    status = provider.status()
+    if not status.get("available"):
+        if status.get("state") == "off":
+            raise _NotSetUp(name)
+        raise LLMUnavailableError(status.get("message") or f"{name} is unavailable")
+    reply = provider.chat([{"role": "system", "content": SYSTEM + STANDIN_FORMAT}, {"role": "user", "content": prompt}],
+                          json_mode=True, max_tokens=700, temperature=0.1, timeout=STANDIN_TIMEOUT_SECONDS)
+    return reply.get("content") or "", reply.get("model") or getattr(provider, "model", None)
+
+
 def _parse(text):
     from .llm.base import loads_lenient
     result = loads_lenient(text)
     if not isinstance(result, dict) or result.get("verdict") not in VERDICTS or not isinstance(result.get("reason"), str):
-        raise ValueError("Gemini gave no usable verdict")
+        raise ValueError("The reviewer gave no usable verdict")
     try:
         confidence = min(1.0, max(0.0, float(result.get("confidence", 0.5))))
     except (TypeError, ValueError):
@@ -133,30 +190,52 @@ def review_record(first_opinion, revised, previous=None, note=None):
     return record
 
 
-def verify(kind, question, evidence, answer, names=(), specialist=None):
-    """Gemini's verdict on `answer`, or None when the second opinion is off. Never raises: a failure is reported
-    as state "unavailable" and the local answer stands on its own."""
+def verify(kind, question, evidence, answer, names=(), specialist=None, answered_by=None):
+    """A reviewer's verdict on `answer`, or None when the second opinion is off (or nobody but the answer's own
+    author could review it). Gemini reviews; a stand-in reviews when Gemini cannot (see the module docstring).
+    `answered_by` is the AI that wrote the answer: it never reviews itself. Never raises: when no reviewer answers,
+    the result has state "unavailable" and the local answer stands on its own."""
     if not enabled():
         return None
-    model = _model()
     started = time.perf_counter()
     # The answer goes first and whole; only the evidence is cut to fit, so the thing being judged is never lost.
     head = json.dumps({"kind": kind, "question": str(question)[:1000], "local_answer": answer}, default=str, ensure_ascii=False)[:6000]
     body = evidence if isinstance(evidence, str) else json.dumps(evidence, default=str, ensure_ascii=False)
     prompt = redact(head + "\n\nEvidence:\n" + body[:MAX_PROMPT_CHARS - len(head)], names)
-    base = {"provider": PROVIDER, "model": model, "note": NOTE}
-    try:
-        result = _parse(_generate(prompt))
-    except HTTPException as error:
-        _remember(kind, specialist, "unavailable", model)
-        return {**base, "state": "unavailable", "reason": f"Second opinion unavailable: {error.detail}"}
-    except Exception as error:  # a malformed or blocked answer must not break the local diagnosis
-        logger.warning("Gemini second opinion failed: %s", error)
-        _remember(kind, specialist, "unavailable", model)
-        return {**base, "state": "unavailable", "reason": "Second opinion unavailable: Gemini gave no usable answer"}
-    store.audit("second_opinion", provider=PROVIDER, state=result["verdict"])
-    _remember(kind, specialist, result["verdict"], model)
-    return {**base, **result, "state": "done", "seconds": round(time.perf_counter() - started, 1)}
+    failures, tried = [], []
+    for name in reviewers(answered_by):
+        label = REVIEWER_NAMES.get(name, name)
+        model = _model() if name == PROVIDER else None
+        try:
+            if name == PROVIDER:
+                text = _generate(prompt)
+            else:
+                text, model = _standin_review(name, prompt)
+            result = _parse(text)
+        except HTTPException as error:
+            tried.append(name)
+            failures.append(f"{label}: {error.detail}")
+            continue
+        except _NotSetUp:
+            continue
+        except Exception as error:  # a malformed, blocked or refused answer must not break the local diagnosis
+            logger.warning("%s second opinion failed: %s", label, error)
+            tried.append(name)
+            failures.append(f"{label}: {'no usable answer' if isinstance(error, ValueError) else error}")
+            continue
+        store.audit("second_opinion", provider=name, state=result["verdict"])
+        _remember(kind, specialist, result["verdict"], model)
+        opinion = {"provider": name, "model": model, "note": NOTE, **result, "state": "done", "seconds": round(time.perf_counter() - started, 1)}
+        if name != PROVIDER:
+            opinion["stand_in_for"] = PROVIDER
+            opinion["stand_in_reason"] = ("Gemini wrote this answer itself" if answered_by == PROVIDER
+                                          else "Gemini could not answer" if PROVIDER in tried else "Gemini was skipped")
+        return opinion
+    if not tried:
+        return None  # only the answer's own author could have reviewed it, and it does not review itself
+    _remember(kind, specialist, "unavailable", _model())
+    return {"provider": PROVIDER, "model": _model(), "note": NOTE, "state": "unavailable",
+            "reason": "Second opinion unavailable: " + "; ".join(failures)}
 
 
 KEEP_SECONDS = 365 * 86400

@@ -1,6 +1,8 @@
 # 13. Backup AI keys (Ollama, Hugging Face) and the troubleshooting decision board
 
-Status: plan, not built. Checked on 2026-12-22 against the running Docker setup.
+Status: P1, P2, P3 and the P5 tie-breaker are built and running in Docker (2026-12-22, see section 6). P0 and P4 wait
+for the local Ollama (the laptop's C: drive is too full to download it); the HF private-repo backup is not built (it
+needs the owner's approval for each push).
 
 ## 1. What the keys can do today (tested live, values never printed)
 
@@ -113,3 +115,17 @@ Tests for every phase: the provider order, 402 / 401 / 429 handling, masking bef
 1. Run the local Ollama brain in Docker (recommended: free and private, about 2 minutes per answer on this CPU)?
 2. Buy Ollama cloud credits for hard cases (optional)?
 3. Allow pushing the learned model to a private HF repo (optional, outward-facing)?
+
+## 6. What was built (2026-12-22)
+
+| Phase | Where | State |
+|---|---|---|
+| P1 Decision board | `backend/agent_brain/decision_board.py`: gates 0-5 stored in `report["decision_board"]` and the decisions folder. Gates 6-8 (approval, re-check, learn) come from the live session in the dashboard ("How this was decided"). Evidence gate: every check failed → low, most failed → medium at most. Review trigger (`review_reason`): confidence not high, a fix would change the device, or a backup wrote it. A reviewer that still disagrees → low plus "a technician should decide". | Live: 2 diagnoses show every gate |
+| P2 Keys | `ollama_cloud` and `huggingface` are vault accounts in `intelligence.py` (encrypted key, recorded permission, budget, never files). HTTP 402 = "no credits": skipped for an hour, never treated as a bad key. `llm/ollama_cloud_provider.py` (default `gpt-oss:120b`) is first in `LLM_FALLBACK`. Stand-in reviewers in `ai_verifier.py` (`SECOND_OPINION_STANDINS`, default `ollama_cloud,groq`), never the author, 90 s cap. `hf.co/<owner>/<repo>[:quant]` in the model menu is checked on the Hub (public, ungated, has a .gguf, licence) before Ollama downloads it. | Live: keys loaded; Ollama cloud: key accepted, no credits; HF: token accepted, Hub checks pass and refuse correctly |
+| P3 AI brain panel | `GET /api/ai/brain` and the panel in the model menu: each provider's state and why, who answers now, the last answer, reviewers, meaning search. Groq reports unavailable while every key rests. | Live |
+| P4 Measure | `backend/learning/vector_eval.py` measures `PLAYBOOK_MEANING_MIN` / `PLAYBOOK_MEANING_MARGIN` and `VECTOR_MIN_SIMILARITY` on labelled English and Roman Urdu complaints, with local embeddings only. | Not run: needs the local Ollama with `qwen3-embedding:0.6b`. Until then 0.62 / 0.03 / 0.80 are placeholders |
+| P5 Tie-breaker | Intake by meaning (`playbooks.match_by_meaning`) with the local embedding model instead of HF hosted zero-shot: nothing leaves the server. | Built; inactive until the embedding model is pulled |
+
+To finish P0 and P4: free about 8 GB on C: (or compact Docker's `docker_data.vhdx`), then `docker compose up -d ollama`,
+`docker compose up model-init` with `OLLAMA_MODEL=qwen3:4b`, then run
+`docker compose exec -T sentinel python -m backend.learning.vector_eval` and `python -m backend.agent_brain.evaluate`.

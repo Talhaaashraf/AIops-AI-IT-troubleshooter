@@ -82,6 +82,13 @@ def embed(texts):
     return [[float(value) for value in vector] for vector in vectors]
 
 
+def cosine(first, second):
+    """Cosine similarity of two vectors (0 when either is empty or zero)."""
+    dot = sum(a * b for a, b in zip(first, second))
+    norm = (sum(a * a for a in first) ** 0.5) * (sum(b * b for b in second) ** 0.5)
+    return dot / norm if norm else 0.0
+
+
 def _connect():
     """The database with sqlite-vec loaded, or None when the extension cannot load here."""
     try:

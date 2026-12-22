@@ -148,7 +148,7 @@ def test_chat_answer_carries_the_second_opinion_but_the_fix_card_is_unchanged(mo
             return {"content": "done", "tool_calls": []}
         return {"content": json.dumps({"plain_explanation": "Restart the spooler", "fix": {"tool_id": "restart_service", "args": {"name": "Spooler"}}})}
 
-    def verify(kind, question, evidence, answer, names=(), specialist=None):
+    def verify(kind, question, evidence, answer, names=(), specialist=None, answered_by=None):
         seen.append((kind, names, specialist))
         return {"state": "done", "verdict": "disagree", "provider": "gemini", "model": "m", "reason": "r", "confidence": 0.5, "concerns": []}
 
@@ -187,7 +187,7 @@ def test_diagnosis_is_checked_before_it_is_shown_and_an_agreeing_review_changes_
 
 
 def disagree_then_agree(seen):
-    def verify(kind, question, evidence, answer, names=(), specialist=None):
+    def verify(kind, question, evidence, answer, names=(), specialist=None, answered_by=None):
         seen.append((kind, answer))
         verdict = "agree" if kind.endswith("_revised") else "disagree"
         return {"state": "done", "verdict": verdict, "provider": "gemini", "model": "m", "reason": f"{verdict} reason", "confidence": 0.8,

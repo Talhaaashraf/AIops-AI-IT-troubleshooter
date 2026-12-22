@@ -1011,14 +1011,47 @@ function formatGb(bytes) {
 function setModelPanel(open) {
   $('model-panel').classList.toggle('hidden', !open);
   $('ai-chip').setAttribute('aria-expanded', String(open));
-  if (open) loadModels();
+  if (open) {
+    loadModels();
+    loadBrain();
+  }
 }
 
 function modelAction(model) {
   if (model.active) return '<span class="status-pill ok">Active</span>';
   if (model.pull?.state === 'downloading') return '<span class="status-pill unknown">Downloading</span>';
   if (model.installed) return `<button class="ghost-button" type="button" data-model-select="${escapeHtml(model.name)}">Switch</button>`;
-  return `<button class="ghost-button" type="button" data-model-pull="${escapeHtml(model.name)}">Download ${model.size_gb} GB</button>`;
+  return `<button class="ghost-button" type="button" data-model-pull="${escapeHtml(model.name)}">Download${model.size_gb ? ` ${model.size_gb} GB` : ''}</button>`;
+}
+
+const BRAIN_STATE_LABELS = { ready: 'ready', off: 'not set up', no_credits: 'no credits', resting: 'resting', down: 'unavailable' };
+
+function renderBrain(data) {
+  const list = $('ai-brain-list');
+  if (!list) return;
+  const last = data.last_answer;
+  const rows = (data.chain || []).map((item, index) => {
+    const tone = item.available ? 'ok' : item.state === 'off' ? 'unknown' : 'failed';
+    const answering = item.id === data.answering ? ' · <strong>answers now</strong>' : '';
+    const outside = item.in_chain === false ? ' · left out by LLM_FALLBACK' : '';
+    return `<div class="ai-brain-row"><span class="ai-brain-step">${index + 1}</span><div><strong>${escapeHtml(item.name)}</strong>
+      <span class="status-pill ${tone}">${escapeHtml(BRAIN_STATE_LABELS[item.state] || item.state || '')}</span>${answering}${outside}
+      <small class="soft-label">${escapeHtml(item.model ? `${item.model} · ` : '')}${escapeHtml(item.message || '')}</small></div></div>`;
+  }).join('');
+  const reviewer = data.second_opinion?.enabled
+    ? `Second opinion: on · reviewers in order: ${(data.second_opinion.order || []).map((id) => escapeHtml(data.second_opinion.names?.[id] || id)).join(' → ')} (never the AI that wrote the answer)`
+    : 'Second opinion: off (turn it on for Gemini in Threat Intelligence settings)';
+  const vector = data.vector_search || {};
+  const meaning = vector.available ? `Meaning search: on (${escapeHtml(vector.model)}, ${vector.embedded_cases} past cases)` : `Meaning search: off${vector.last_error ? ` (${escapeHtml(vector.last_error)})` : ''}; keyword match only`;
+  list.innerHTML = `${rows}<p class="soft-label">${reviewer}</p><p class="soft-label">${meaning}</p>${last ? `<p class="soft-label">Last answer: ${escapeHtml(BACKUP_AI_NAMES[last.provider] || (last.provider === 'ollama' ? 'Local Ollama' : last.provider))}${last.model ? ` (${escapeHtml(last.model)})` : ''} at ${new Date(last.at * 1000).toLocaleTimeString()}</p>` : ''}`;
+}
+
+async function loadBrain() {
+  try {
+    renderBrain(await fetch('/api/ai/brain').then(readJson));
+  } catch (error) {
+    if ($('ai-brain-list')) $('ai-brain-list').innerHTML = `<p class="soft-label">${escapeHtml(friendlyError(error))}</p>`;
+  }
 }
 
 function modelProgress(pull) {
@@ -1039,7 +1072,7 @@ function renderModels(data) {
     <div class="model-option${model.active ? ' active' : ''}">
       <div class="model-option-main">
         <strong>${escapeHtml(model.label)}</strong>
-        <small class="model-meta">${escapeHtml(model.name)} · ${model.size_gb} GB · needs ~${model.ram_gb} GB free RAM · <span class="${model.commercial ? '' : 'model-warn'}">${escapeHtml(model.license)}${model.commercial ? '' : ' (no commercial use)'}</span></small>
+        <small class="model-meta">${escapeHtml(model.name)} · ${model.size_gb ?? '?'} GB · needs ~${model.ram_gb ?? '?'} GB free RAM · <span class="${model.commercial ? '' : 'model-warn'}">${escapeHtml(model.license)}${model.commercial ? '' : model.commercial === false ? ' (no commercial use)' : ' (check the licence)'}</span></small>
         <p>${escapeHtml(model.note)} <span class="model-speed">${escapeHtml(model.speed)}.</span></p>
         ${modelProgress(model.pull)}
       </div>
@@ -1239,24 +1272,28 @@ function secondOpinionHtml(op, review) {
   if (!op) return '';
   const reviewed = reviewHtml(review);
   if (op.state !== 'done') return `${reviewed}<p class="second-opinion unavailable soft-label">${escapeHtml(op.reason || 'Second opinion unavailable.')}</p>`;
-  const label = { agree: 'Gemini agrees', partly: 'Gemini partly agrees', disagree: 'Gemini disagrees' }[op.verdict] || 'Gemini';
+  const who = REVIEWER_NAMES[op.provider] || 'The reviewer';
+  const label = `${who} ${{ agree: 'agrees', partly: 'partly agrees', disagree: 'disagrees' }[op.verdict] || 'reviewed it'}`;
+  const standIn = op.stand_in_reason ? ` · stand-in reviewer (${escapeHtml(op.stand_in_reason)})` : '';
   const concerns = (op.concerns || []).length ? `<ul>${op.concerns.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '';
-  return `<div class="second-opinion ${escapeHtml(op.verdict)}"><strong>${label}</strong> <span class="soft-label">${escapeHtml(op.model || '')} · confidence ${Math.round((Number(op.confidence) || 0) * 100)}%</span>
+  return `<div class="second-opinion ${escapeHtml(op.verdict)}"><strong>${escapeHtml(label)}</strong> <span class="soft-label">${escapeHtml(op.model || '')} · confidence ${Math.round((Number(op.confidence) || 0) * 100)}%${standIn}</span>
     <p>${escapeHtml(op.reason)}</p>${concerns}<small class="soft-label">${escapeHtml(op.note || 'Second opinion only.')}</small></div>${reviewed}`;
 }
+
+const REVIEWER_NAMES = { gemini: 'Gemini', ollama_cloud: 'Ollama cloud', groq: 'Groq' };
 
 function reviewHtml(review) {
   if (!review) return '';
   const first = { disagree: 'disagreed with', partly: 'partly agreed with' }[review.first_verdict] || 'questioned';
   const concerns = (review.first_concerns || []).length ? `<ul>${review.first_concerns.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '';
-  const head = review.revised ? `Revised after review: Gemini ${first} the first answer, so the local AI re-checked the evidence and wrote this one.`
-    : `Gemini ${first} the answer. ${review.note || ''}`;
+  const head = review.revised ? `Revised after review: the reviewer ${first} the first answer, so the local AI re-checked the evidence and wrote this one.`
+    : `The reviewer ${first} the answer. ${review.note || ''}`;
   return `<details class="second-opinion-review soft-label"><summary>${escapeHtml(head)}</summary>
-    <p>Gemini's first reason: ${escapeHtml(review.first_reason || '')}</p>${concerns}
+    <p>The reviewer's first reason: ${escapeHtml(review.first_reason || '')}</p>${concerns}
     ${review.previous_answer ? `<p>First answer: ${escapeHtml(review.previous_answer)}</p>` : ''}</details>`;
 }
 
-const BACKUP_AI_NAMES = { groq: 'Groq', gemini: 'Gemini' };
+const BACKUP_AI_NAMES = { ollama_cloud: 'Ollama cloud', groq: 'Groq', gemini: 'Gemini' };
 
 function backupAiLabel(provider) {
   // Ollama was unavailable, so a cloud AI answered on masked data; the answer is saved to train the local model.
@@ -2853,6 +2890,44 @@ function renderEscalation(report) {
   return `<div class="ts-escalate"><small class="ts-label">CONSIDER ESCALATING</small><ul class="ts-list">${items}</ul>${esc.note ? `<p class="soft-label">${escapeHtml(esc.note)}</p>` : ''}</div>`;
 }
 
+const GATE_TONES = {
+  passed: 'ok', decided: 'ok', answered: 'ok', agree: 'ok', used: 'ok', clear: 'ok', done: 'ok', learned: 'ok',
+  partial: 'warn', capped: 'warn', partly: 'warn', fallback: 'warn', general: 'warn', overruled: 'warn',
+  failed: 'failed', disagree: 'failed', unavailable: 'failed', not_fixed: 'failed',
+};
+
+// Gates 6-8 happen after the diagnosis, so they come from the live session: approvals, the re-check, learning.
+function outcomeGates(report, session) {
+  const solutions = report.solutions || [];
+  const ran = solutions.filter((item) => ['running', 'applied', 'failed'].includes(item.status)).length;
+  const byHand = solutions.filter((item) => item.status === 'done').length;
+  const rejected = solutions.filter((item) => item.status === 'rejected').length;
+  const approval = ran || byHand || rejected
+    ? { state: 'done', summary: [ran && `${ran} approved and run`, byHand && `${byHand} done by hand`, rejected && `${rejected} rejected`].filter(Boolean).join(', ') + '.' }
+    : { state: 'waiting', summary: 'Nothing runs on the device until you approve a solution.' };
+  const verify = session.verify;
+  const recheck = verify
+    ? { state: verify.resolved ? 'passed' : verify.resolved === false ? 'not_fixed' : 'partial', summary: verify.resolved ? 'The same checks ran again: the problem is gone.' : verify.resolved === false ? 'The same checks ran again: not fixed yet.' : 'Could not verify.' }
+    : report.recheck ? { state: 'partial', summary: report.recheck.summary || 'Rechecked.' }
+      : { state: 'waiting', summary: 'After a fix, the same read-only checks run again to confirm it.' };
+  const learn = verify?.resolved
+    ? { state: 'learned', summary: 'Verified fix: this case can now teach the AI.' }
+    : { state: 'waiting', summary: 'Only a fix the re-check verified (or your rating) teaches the AI.' };
+  return [{ id: 'approval', title: 'Your approval', ...approval }, { id: 'recheck', title: 'Re-check', ...recheck }, { id: 'learn', title: 'Learn', ...learn }];
+}
+
+function renderDecisionBoard(report, session) {
+  const board = report.decision_board;
+  if (!board) return '';
+  const gates = [...(board.gates || []), ...outcomeGates(report, session)];
+  const items = gates.map((gate, index) => `<li class="gate gate-${GATE_TONES[gate.state] || 'muted'}"><span class="gate-step">${index}</span>
+    <div><strong>${escapeHtml(gate.title)}</strong> <span class="gate-state">${escapeHtml(String(gate.state).replace('_', ' '))}</span><p>${escapeHtml(gate.summary)}</p></div></li>`).join('');
+  const trail = (board.confidence_trail || []).map((step) => `${escapeHtml(step.stage)}: <strong>${escapeHtml(step.confidence || '?')}</strong>`).join(' → ');
+  const decided = { rules: 'the rules (checks)', ai: 'the AI, checked against the findings', technician: 'nobody yet: a technician should decide' }[board.decided_by] || board.decided_by;
+  return `<details class="ts-similar decision-board"${board.needs_technician ? ' open' : ''}><summary class="ts-label">HOW THIS WAS DECIDED · decided by ${escapeHtml(decided)}</summary>
+    <p class="soft-label">Confidence: ${trail}</p><ol class="gate-list">${items}</ol><p class="soft-label">${escapeHtml(board.rule || '')}</p></details>`;
+}
+
 function renderFleet(report) {
   const fleet = report.fleet;
   if (!fleet || !fleet.message) return '';
@@ -2914,7 +2989,9 @@ function renderTroubleshootSession(session) {
       <strong>${escapeHtml(report.root_cause)}</strong>
       ${report.remaining_uncertainty ? `<p class="ts-uncertainty soft-label">Remaining uncertainty: ${escapeHtml(report.remaining_uncertainty)}</p>` : ''}
     </div>
+    ${report.needs_technician ? '<p class="ts-error">The diagnosing AI and the reviewing AI disagree on this evidence. A technician should decide before anything is changed.</p>' : ''}
     ${secondOpinionHtml(report.second_opinion, report.review)}
+    ${renderDecisionBoard(report, session)}
     ${renderEscalation(report)}
     ${renderFleet(report)}
     ${evidence ? `<small class="ts-label">EVIDENCE</small><ul class="ts-list">${evidence}</ul>` : ''}
@@ -3845,6 +3922,29 @@ function wireEvents() {
     if (select) selectModel(select.dataset.modelSelect);
     const pull = event.target.closest('[data-model-pull]');
     if (pull) pullModel(pull.dataset.modelPull);
+  });
+  $('hf-model-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const input = $('hf-model-name');
+    const name = input.value.trim();
+    if (!/^hf\.co\/[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*(:[\w.-]+)?$/.test(name)) {
+      showModelError(new Error('Use the Ollama name of a Hugging Face model: hf.co/owner/repo or hf.co/owner/repo:Q4_K_M'));
+      return;
+    }
+    const button = event.submitter || event.target.querySelector('button');
+    button.disabled = true;
+    $('model-panel-status').className = 'model-panel-status';
+    setText('model-panel-status', `Checking ${name} on the Hugging Face Hub...`);
+    try {
+      await modelRequest('/api/ai/models/pull', name);
+      input.value = '';
+      setText('model-panel-status', `${name} passed the Hub check and is downloading. Switch to it when it is done.`);
+      loadModels();
+    } catch (error) {
+      showModelError(error);
+    } finally {
+      button.disabled = false;
+    }
   });
   document.addEventListener('click', (event) => {
     if (!event.target.closest('.model-switcher')) setModelPanel(false);

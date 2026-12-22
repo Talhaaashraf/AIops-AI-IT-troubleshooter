@@ -1,8 +1,9 @@
-"""Backup brain: when the local Ollama model is unavailable, Groq (then Gemini) answers instead.
+"""Backup brain: when the local Ollama model is unavailable, Ollama cloud, then Groq, then Gemini answers instead.
 
-Order and on/off: LLM_FALLBACK (default "groq,gemini"; "off" turns it off). A backup is used only when it is set up:
-Groq needs GROQ_API_KEY(S), Gemini needs its key and recorded permission in Threat Intelligence settings (and its
-request budget applies). Ollama always comes first; a slow Ollama (timeout) is not replaced, only a missing one.
+Order and on/off: LLM_FALLBACK (default "ollama_cloud,groq,gemini"; "off" turns it off). A backup is used only when it
+is set up: Groq needs GROQ_API_KEY(S); Ollama cloud and Gemini need their key and recorded permission in Threat
+Intelligence settings (and their request budget applies). An Ollama cloud account without credits is skipped for an
+hour at a time. Ollama always comes first; a slow Ollama (timeout) is not replaced, only a missing one.
 
 Before anything leaves the server, device names, users, IP and MAC addresses and e-mail addresses are masked. Every
 backup answer is saved with the masked messages (learning/cloud_answers.py) so the local model can be trained on them
@@ -12,11 +13,41 @@ later. A backup answer is advice like any other: nothing runs on a device withou
 import logging
 import os
 import socket
+import threading
+import time
 
 from .base import LLMDisconnectedError, LLMTimeoutError, LLMUnavailableError
 
 logger = logging.getLogger(__name__)
-BACKUPS = ("groq", "gemini")
+BACKUPS = ("ollama_cloud", "groq", "gemini")
+NAMES = {"ollama": "Local Ollama", "ollama_cloud": "Ollama cloud", "groq": "Groq", "gemini": "Gemini"}
+_last = {}  # who answered the last AI call: {"provider", "model", "backup_for", "at"} (labels only, no content)
+_last_lock = threading.Lock()
+
+
+def remember_answer(provider, model, backup_for=None):
+    with _last_lock:
+        _last.clear()
+        _last.update(provider=provider, model=model, backup_for=backup_for, at=time.time())
+
+
+def last_answer():
+    with _last_lock:
+        return dict(_last) or None
+
+
+def make_backup(name):
+    """A fresh provider object for a backup name (also used for stand-in reviewers)."""
+    if name == "groq":
+        from .groq_provider import GroqProvider
+        return GroqProvider()
+    if name == "ollama_cloud":
+        from .ollama_cloud_provider import OllamaCloudProvider
+        return OllamaCloudProvider()
+    if name == "gemini":
+        from .gemini_provider import GeminiProvider
+        return GeminiProvider()
+    raise ValueError(f"Unknown backup AI '{name}'")
 
 
 def backup_order():
@@ -65,13 +96,12 @@ class BackupProvider:
 
     def _backup(self, name):
         if name not in self._backups:
-            if name == "groq":
-                from .groq_provider import GroqProvider
-                self._backups[name] = GroqProvider()
-            else:
-                from .gemini_provider import GeminiProvider
-                self._backups[name] = GeminiProvider()
+            self._backups[name] = make_backup(name)
         return self._backups[name]
+
+    def backup(self, name):
+        """The shared provider object of one backup (its rate-limit state included), or None if unknown."""
+        return self._backup(name) if name in BACKUPS else None
 
     def backups(self):
         return [self._backup(name) for name in backup_order()]
@@ -107,7 +137,7 @@ class BackupProvider:
         if not backup:
             return status
         return {**backup.status(), "available": True, "provider": backup.name, "backup_for": self.primary.name, "primary_message": status.get("message"),
-                "message": f"Ollama is unavailable, so {backup.name.title()} answers as a backup (device names, users, IP and e-mail addresses "
+                "message": f"Ollama is unavailable, so {NAMES.get(backup.name, backup.name)} answers as a backup (device names, users, IP and e-mail addresses "
                            "are masked). Its answers are saved to train the local model."}
 
     def is_available(self):
@@ -121,7 +151,9 @@ class BackupProvider:
     def chat(self, messages, **kwargs):
         if self.primary.is_available():
             try:
-                return self.primary.chat(messages, **kwargs)
+                reply = self.primary.chat(messages, **kwargs)
+                remember_answer(self.primary.name, reply.get("model"))
+                return reply
             except (LLMTimeoutError, LLMDisconnectedError):
                 raise  # Ollama is there, only slow or restarting: the caller retries or answers from the rules
             except LLMUnavailableError as error:
@@ -142,6 +174,7 @@ class BackupProvider:
                 errors.append(f"{backup.name}: {error}")
                 continue
             reply = {**reply, "provider": backup.name, "backup_for": self.primary.name}
+            remember_answer(backup.name, reply.get("model"), self.primary.name)
             try:
                 from ..learning import cloud_answers
                 cloud_answers.save(backup.name, reply.get("model"), "tool_pick" if kwargs.get("tools") else "answer", sent, reply)

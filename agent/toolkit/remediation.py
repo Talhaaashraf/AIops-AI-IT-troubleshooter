@@ -7,12 +7,15 @@ allow-listed operation; arguments are validated and never reach a shell.
 """
 
 import os
+import re
 import shutil
+import stat
+import sys
 import time
 
 import psutil
 
-from .common import human_size, is_admin, os_name, powershell, run_command
+from .common import directory_size, human_size, is_admin, os_name, powershell, run_command
 from .diagnostics import temp_directories, trash_directories, valid_service_name
 from .registry import tool
 
@@ -82,11 +85,97 @@ def clear_temp_files(older_than_hours=24):
             "data": {"freed": human_size(freed), "deleted": deleted, "skipped": skipped}, "rollback_hint": "Temp files are disposable; nothing to restore."}
 
 
-@tool("empty_recycle_bin", "Permanently empty the Recycle Bin / Trash. Deleted files cannot be recovered afterwards.", risk="medium", timeout=600)
+USER_SID = re.compile(r"S-1-5-[0-9-]+")
+
+
+def windows_recycle_bins():
+    """Every fixed drive's $Recycle.Bin (one folder per user SID inside)."""
+    bins = []
+    for partition in psutil.disk_partitions(all=False):
+        if "fixed" in (partition.opts or "").lower():
+            path = os.path.join(partition.mountpoint, "$Recycle.Bin")
+            if os.path.isdir(path) and not _is_link(path):
+                bins.append(path)
+    return bins
+
+
+def _is_link(path):
+    """A symlink, junction or other reparse point. The agent runs as SYSTEM: a junction a user planted in a bin (say
+    D:\\$Recycle.Bin -> C:\\Windows) must be removed itself, never followed into."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _retry_writable(func, path, _error):
+    os.chmod(path, stat.S_IWRITE)  # deleted read-only files keep their attribute in the bin
+    func(path)
+
+
+def _remove(path):
+    """Delete a file or folder, read-only ones too. A link or junction is removed itself, never followed."""
+    if _is_link(path):
+        os.rmdir(path) if os.path.isdir(path) else os.unlink(path)
+    elif os.path.isdir(path):
+        shutil.rmtree(path, **({"onexc": _retry_writable} if sys.version_info >= (3, 12) else {"onerror": _retry_writable}))
+    else:
+        os.chmod(path, stat.S_IWRITE)
+        os.remove(path)
+
+
+def _empty_windows_bins():
+    """Delete what each user's Recycle Bin folder holds. Clear-RecycleBin empties only the bin of the account that
+    runs it: as the agent's SYSTEM task that is SYSTEM's own (usually empty, which fails with "cannot find the path"),
+    never the users' bins the disk check measured. With administrator rights every user's bin is emptied; without
+    them only the agent's own account's, and the others are reported."""
+    freed = removed = failed = 0
+    users, no_access = set(), set()
+    for root in windows_recycle_bins():
+        try:
+            folders = os.listdir(root)
+        except OSError:
+            continue
+        for sid in folders:
+            folder = os.path.join(root, sid)
+            if not USER_SID.fullmatch(sid) or _is_link(folder) or not os.path.isdir(folder):
+                continue
+            try:
+                entries = os.listdir(folder)
+            except OSError:  # another user's bin without administrator rights
+                no_access.add(sid)
+                continue
+            for name in entries:
+                if name.lower() == "desktop.ini":  # the bin's own settings file, not a deleted item
+                    continue
+                path = os.path.join(folder, name)
+                try:
+                    size = 0 if _is_link(path) else directory_size(path) if os.path.isdir(path) else os.path.getsize(path)
+                    _remove(path)
+                    freed += size
+                    removed += 1
+                    users.add(sid)
+                except OSError:
+                    failed += 1
+    summary = f"Recycle Bin emptied: removed {removed} item(s), freed {human_size(freed)}" if removed else "The Recycle Bin was already empty"
+    if users:
+        summary += f" ({len(users)} user(s))"
+    if failed:
+        summary += f"; {failed} item(s) could not be deleted"
+    if no_access:
+        summary += f"; {len(no_access)} other user(s)' bins need administrator rights"
+    ok = bool(removed) or not (failed or no_access)
+    return {"ok": ok, "changed": removed > 0, "summary": summary if ok else f"Could not empty the Recycle Bin: {summary}",
+            "data": {"freed": human_size(freed), "removed": removed, "failed": failed, "users": len(users), "no_access": len(no_access)},
+            "rollback_hint": "Emptied items cannot be restored."}
+
+
+@tool("empty_recycle_bin", "Permanently empty the Recycle Bin / Trash. On Windows with administrator rights (the agent's SYSTEM task) this is every "
+      "user's Recycle Bin on every fixed drive. Deleted files cannot be recovered afterwards.", risk="medium", timeout=600)
 def empty_recycle_bin():
     if os_name() == "Windows":
-        result = powershell("Clear-RecycleBin -Force -ErrorAction Stop", timeout=600)
-        return _result(result, "Recycle Bin emptied", "Could not empty the Recycle Bin")
+        return _empty_windows_bins()
     removed = 0
     for folder in trash_directories():
         for name in os.listdir(folder):

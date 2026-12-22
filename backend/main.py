@@ -131,7 +131,9 @@ async def security_headers_middleware(request: Request, call_next):
         headers["Content-Security-Policy"] = _content_security_policy(request)
     headers["X-Content-Type-Options"] = "nosniff"
     headers["X-Frame-Options"] = "DENY"
-    headers["Referrer-Policy"] = "no-referrer"
+    # same-origin: other sites get no referrer. Not no-referrer: with it, browsers send "Origin: null" on the login
+    # form's POST, which the cross-site check (same_origin) has to refuse.
+    headers["Referrer-Policy"] = "same-origin"
     headers["Cross-Origin-Opener-Policy"] = "same-origin"
     headers["Permissions-Policy"] = "camera=(self), microphone=(self), geolocation=(), payment=(), usb=()"
     if request.url.scheme == "https":
@@ -150,7 +152,11 @@ def same_origin(headers):
     origin = headers.get("origin")
     if origin is None:
         return True
-    return origin != "null" and urlparse(origin).netloc.lower() == headers.get("host", "").lower()
+    if origin == "null":
+        # A form POST from a page that hides its referrer (an old cached page, a privacy extension) says "null";
+        # the browser's own Sec-Fetch-Site, which no page can set, still tells same-site apart from cross-site.
+        return headers.get("sec-fetch-site") == "same-origin"
+    return urlparse(origin).netloc.lower() == headers.get("host", "").lower()
 
 
 @app.middleware("http")
@@ -1202,7 +1208,7 @@ def threat_explain(device_id: str, payload: dict):
     if not result["summary"]:
         result = {**threat_rules.rules_explanation(analysis), "source": "rules", "note": "The AI gave no usable answer"}
     _record_ai("threat_analysis", target.device_id, think, {"summary": result["summary"], "priorities": result["priorities"], "steps": result["next_steps"]})
-    if result.get("source") == "ai" and result.get("answered_by") != "gemini":  # Gemini does not review its own answer
+    if result.get("source") == "ai":  # the AI that wrote it never reviews itself (ai_verifier.reviewers)
         result = _reviewed_threat_explanation(target, analysis, think, result)
     return result
 
@@ -1218,7 +1224,7 @@ def _reviewed_threat_explanation(target, analysis, think, result):
     def answer(item):
         return {"summary": item["summary"], "priorities": item["priorities"]}
 
-    opinion = ai_verifier.verify("threat_analysis", question, evidence, answer(result), names, "security")
+    opinion = ai_verifier.verify("threat_analysis", question, evidence, answer(result), names, "security", answered_by=result.get("answered_by"))
     if ai_verifier.needs_revision(opinion):
         try:
             revised = explain_threats(analysis, think=think, review=ai_verifier.review_note(opinion, answer(result)))
@@ -1226,11 +1232,12 @@ def _reviewed_threat_explanation(target, analysis, think, result):
             logger.warning("Threat explanation revision failed: %s", error)
             revised = None
         if revised and revised["summary"]:
-            again = ai_verifier.verify("threat_analysis" + ai_verifier.REVISED, question, evidence, answer(revised), names, "security")
+            again = ai_verifier.verify("threat_analysis" + ai_verifier.REVISED, question, evidence, answer(revised), names, "security",
+                                       answered_by=revised.get("answered_by") or result.get("answered_by"))
             _record_ai("threat_analysis", target.device_id, think, {"summary": revised["summary"], "priorities": revised["priorities"],
                                                                      "steps": revised["next_steps"], "revised_after_review": True})
             revised["review"] = ai_verifier.review_record(opinion, True, result["summary"])
-            result, opinion = revised, again or {**opinion, "state": "unavailable", "reason": "Gemini could not check the revised explanation."}
+            result, opinion = revised, again or {**opinion, "state": "unavailable", "reason": "The reviewer could not check the revised explanation."}
         else:
             result["review"] = ai_verifier.review_record(opinion, False, note="The local AI could not write a revised explanation; this is its first answer.")
     result["second_opinion"] = opinion
@@ -1783,9 +1790,16 @@ def _ollama_provider():
 
 def _catalog_model(payload):
     name = str(payload.get("model", "")).strip()
-    if name not in llm_catalog.CATALOG_NAMES:
-        raise HTTPException(status_code=400, detail=f"Unknown model '{name}'. Choose one of: {', '.join(sorted(llm_catalog.CATALOG_NAMES))}")
-    return name
+    known = llm_catalog.known_model(name)
+    if not known:
+        raise HTTPException(status_code=400, detail=f"Unknown model '{name}'. Choose one of: {', '.join(sorted(llm_catalog.CATALOG_NAMES))}, "
+                                                    "or add a Hugging Face model (hf.co/<owner>/<repo>) first")
+    return known["name"]
+
+
+def _installed(name, installed):
+    names = {item.casefold() for item in installed}
+    return name.casefold() in names or f"{name}:latest".casefold() in names
 
 
 @app.get("/api/ai/models")
@@ -1800,11 +1814,11 @@ def ai_models():
         {
             **item,
             # A finished download counts at once; Ollama's model list is cached for a few seconds.
-            "installed": item["name"] in installed or f"{item['name']}:latest" in installed or (pulls.get(item["name"]) or {}).get("state") == "done",
-            "active": item["name"] == provider.base_model,
+            "installed": _installed(item["name"], installed) or (pulls.get(item["name"]) or {}).get("state") == "done",
+            "active": item["name"].casefold() == provider.base_model.casefold(),
             "pull": pulls.get(item["name"]),
         }
-        for item in llm_catalog.CATALOG
+        for item in llm_catalog.all_models()
     ]
     return {"provider": "ollama", "switchable": True, "current": provider.base_model, "running_model": status.get("model"), "available": status.get("available"), "load_error": provider.last_load_error, "models": models}
 
@@ -1828,8 +1842,61 @@ async def ai_select_model(payload: dict):
 @app.post("/api/ai/models/pull")
 def ai_pull_model(payload: dict):
     provider = _ollama_provider()
-    name = _catalog_model(payload)
+    requested = str(payload.get("model", "")).strip()
+    if requested.lower().startswith("hf.co/") and not llm_catalog.known_model(requested):
+        # A Hugging Face model: check the repository on the Hub before Ollama downloads anything.
+        try:
+            entry = llm_catalog.check_hf_model(requested)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        llm_catalog.remember_custom(entry)
+        decision_log.record("model_switch", entry["name"], {"action": f"Added {entry['name']} from the Hugging Face Hub and started its download",
+                                                            "model": entry["name"], "license": entry["license"], "size_gb": entry["size_gb"], "approved_by": "operator"})
+    name = _catalog_model({"model": requested})
     return {"model": name, "started": llm_catalog.start_pull(provider.host, name)}
+
+
+@app.get("/api/ai/brain")
+def ai_brain():
+    """The AI chain at a glance (decision board gate 4 and 5): who answers now, each provider's state and why, who
+    reviews, and meaning search. Labels and states only: no key, prompt or answer text."""
+    from .ai_verifier import enabled as second_opinion_enabled, reviewers
+    from .learning import vectors
+    from .llm.backup import BACKUPS, NAMES, backup_order, last_answer
+
+    def entry(provider_id, role, status, in_chain=True):
+        available = bool(status.get("available"))
+        state = "ready" if available else status.get("state") or "down"
+        return {"id": provider_id, "name": NAMES.get(provider_id, provider_id), "role": role, "in_chain": in_chain, "available": available,
+                "state": state, "model": status.get("model"), "message": status.get("message"), "retry_in_seconds": status.get("retry_in_seconds")}
+
+    provider = get_llm_provider()
+    chain = [{"id": "rules", "name": "Rules + playbooks", "role": "always", "in_chain": True, "available": True, "state": "ready", "model": None,
+              "message": "Instant findings from the checks; answers on its own when every AI is down."}]
+    primary = getattr(provider, "primary", None)
+    if primary is not None:
+        chain.append(entry("ollama", "brain", primary.status()))
+        order = backup_order()
+        for name in sorted(BACKUPS, key=lambda item: order.index(item) if item in order else len(order)):
+            try:
+                chain.append(entry(name, "backup", provider.backup(name).status(), name in order))
+            except Exception as error:  # one broken backup must not hide the others
+                chain.append({"id": name, "name": NAMES.get(name, name), "role": "backup", "in_chain": name in order, "available": False,
+                              "state": "down", "message": f"Status failed: {type(error).__name__}"})
+    else:
+        chain.append(entry(provider.name, "brain", provider.status()))
+    try:
+        vector = vectors.stats()
+    except Exception as error:
+        vector = {"available": False, "last_error": type(error).__name__}
+    hf = intelligence.status("huggingface")
+    return {"answering": llm_answering(provider), "last_answer": last_answer(), "chain": chain,
+            "second_opinion": {"enabled": second_opinion_enabled(), "order": reviewers(None), "names": {key: NAMES.get(key, key) for key in reviewers(None)}},
+            "vector_search": {key: vector.get(key) for key in ("enabled", "available", "model", "min_similarity", "embedded_cases", "last_error")},
+            "huggingface": {"configured": hf["configured"], "enabled": hf["enabled"], "connection": hf["connection"].get("state")},
+            "suggest_only": True}
 
 
 # ============================================================================

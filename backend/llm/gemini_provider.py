@@ -65,7 +65,7 @@ class GeminiProvider:
     def status(self):
         from .. import ai_verifier
         enabled = ai_verifier.enabled()
-        return {"available": enabled, "provider": self.name, "model": self.model if enabled else None,
+        return {"available": enabled, "provider": self.name, "model": self.model if enabled else None, "state": "ready" if enabled else "off",
                 "message": "Gemini ready" if enabled else "Gemini is off: turn it on in Threat Detection > Threat Intelligence Settings"}
 
     def is_available(self):

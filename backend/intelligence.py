@@ -330,12 +330,19 @@ def request(provider, method, path, expect=None, **kwargs):
 
 def _send(provider, method, path, key, slot, rotate, kwargs):
     headers = ({"x-apikey": key} if provider == "virustotal" else {"x-goog-api-key": key} if provider in VERIFIERS
+               else {"Authorization": f"Bearer {key}"} if provider in AI_ACCOUNTS
                else {"api-key": key, "User-Agent": "Falcon Sandbox"})
+    kwargs = dict(kwargs)
+    timeout = kwargs.pop("timeout", None) or 40  # a large cloud model can need longer than a reputation lookup
     try:
-        with httpx.Client(timeout=40, follow_redirects=False, trust_env=False) as client:
+        with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
             response = client.request(method, ENDPOINTS[provider] + path, headers=headers, **kwargs)
         if response.status_code == 404 and method == "GET" and path.startswith("/files/"):
             return None
+        if response.status_code == 402 and provider in AI_ACCOUNTS:
+            # The key is accepted but the account has no credits or plan: rest for an hour, never treat it as a bad key.
+            store.state_set("connection:" + provider, {**store.state_get("connection:" + provider, {}), "state": "no_credits", "checked_at": time.time(), "http_status": 402})
+            raise HTTPException(402, "The account has no credits or plan for this request (the key itself was accepted)")
         if response.status_code == 429:
             delay = response.headers.get("Retry-After", "60")
             try:
@@ -358,6 +365,13 @@ def _send(provider, method, path, key, slot, rotate, kwargs):
         if provider in VERIFIERS and response.status_code == 404:
             store.state_set("connection:" + provider, {**store.state_get("connection:" + provider, {}), "state": "unavailable", "checked_at": time.time()})
             raise HTTPException(502, "Gemini does not know this model id; check the model name in its settings")
+        if provider in AI_ACCOUNTS and response.status_code in (400, 404):
+            # The account works; this request or model id was refused. The reason is short (never request content).
+            try:
+                reason = str((response.json() or {}).get("error") or "")[:200]
+            except ValueError:
+                reason = ""
+            raise HTTPException(404 if response.status_code == 404 else 400, f"The provider refused the request: {reason or response.status_code}")
         if not 200 <= response.status_code < 300:
             store.state_set("connection:" + provider, {**store.state_get("connection:" + provider, {}), "state": "unavailable", "checked_at": time.time()})
             raise HTTPException(502, "Provider failed or attempted a redirect")
@@ -469,7 +483,30 @@ def test_connection(provider: str):
     if provider in VERIFIERS:
         from .ai_verifier import test
         return test()
+    if provider in AI_ACCOUNTS:
+        return test_ai_account(provider)
     return job(enqueue(provider, "", "capability"))
+
+
+def test_ai_account(provider):
+    """Settings "Test connection" for Ollama cloud and Hugging Face: one tiny call. Shaped like a finished lookup job."""
+    try:
+        if provider == "huggingface":
+            account = request(provider, "GET", "/api/whoami-v2") or {}
+            token = (account.get("auth") or {}).get("accessToken") or {}
+            detail, state = f"Hugging Face accepted the token ({token.get('role') or 'unknown'} token). Model downloads work; hosted inference needs credits on the account.", "completed"
+        else:
+            model = model_id(provider)
+            store.state_set("connection:" + provider, {"state": "untested"})  # a test always tries again, even while resting
+            request(provider, "POST", "/api/chat", timeout=60, json={"model": model, "stream": False, "messages": [{"role": "user", "content": "Reply with: ok"}],
+                                                                     "options": {"num_predict": 20}})
+            detail, state = f"Ollama cloud answered with model {model}.", "completed"
+    except HTTPException as error:
+        state = "failed"
+        detail = (f"The key works, but the account has no credits or plan (ollama.com/plans). Until then this backup is skipped "
+                  f"and checked again every hour." if error.status_code == 402 else f"{provider} test failed: {error.detail}")
+    store.audit("provider_test", provider=provider, state=state)
+    return {"job_id": None, "provider": provider, "state": state, "result": {"detail": detail}}
 
 
 @router.get("/{provider}/files/{sha}")
@@ -541,14 +578,17 @@ async def explain_hash(sha: str):
         return {"sha256": sha, "status": "completed", "summary": result["summary"][:4000], "local_verdict": verdict,
                 "evidence_refs": [ref for ref in result.get("evidence_refs", []) if ref in PROVIDERS],
                 "next_steps": [step[:500] for step in result.get("next_steps", []) if isinstance(step, str)][:6], "provenance": "external-sandbox-or-reputation"}
+    from .llm import answering_provider
+    answered_by = await asyncio.to_thread(answering_provider)
     try:
         result = await run_ai(generate)
     except Exception:
         return {"sha256": sha, "status": "unavailable", "summary": "AI explanation unavailable; provider evidence remains available. No device action was performed."}
     from . import ai_verifier
-    # Cross-check: the local model's verdict against what VirusTotal / Hybrid Analysis reported, then (optional) Gemini.
+    # Cross-check: the local model's verdict against what VirusTotal / Hybrid Analysis reported, then (optional) a reviewer.
     result["agreement"] = ai_verifier.agreement(result["local_verdict"], reports)
     result["second_opinion"] = await asyncio.to_thread(ai_verifier.verify, "file_reputation", f"Is file {sha} malicious?", reports,
-                                                       {"verdict": result["local_verdict"], "summary": result["summary"]}, specialist="security")
+                                                       {"verdict": result["local_verdict"], "summary": result["summary"]}, specialist="security",
+                                                       answered_by=answered_by)
     store.audit("intelligence_explanation", sha256=sha, state=result["agreement"]["state"])
     return result

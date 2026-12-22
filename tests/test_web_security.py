@@ -53,7 +53,12 @@ def test_cross_site_requests_are_refused(client):
     assert client.post("/api/troubleshoot", json=body, headers={"Origin": "https://evil.example"}).status_code == 403
     assert client.post("/api/troubleshoot", json=body, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
     assert client.post("/api/troubleshoot", json=body, headers={"Origin": "null"}).status_code == 403
+    assert client.post("/api/troubleshoot", json=body, headers={"Origin": "null", "Sec-Fetch-Site": "same-site"}).status_code == 403
     assert client.post("/login", data={"password": "x"}, headers={"Origin": "https://evil.example"}).status_code == 403
+    # A login form posted from a page without a referrer says "Origin: null"; the browser still marks it same-origin.
+    login = client.post("/login", data={"password": "correct-horse-battery"}, headers={"Origin": "null", "Sec-Fetch-Site": "same-origin"},
+                        follow_redirects=False)
+    assert login.status_code == 303 and login.headers["location"] == "/"
     # The dashboard itself (same origin) and agents (no Origin header) pass the check.
     assert client.post("/api/troubleshoot", json=body, headers={"Origin": "http://aiops.test"}).status_code == 400
     assert client.post("/api/troubleshoot", json=body).status_code == 400
@@ -66,7 +71,7 @@ def test_secure_headers(client):
     csp = page.headers["content-security-policy"]
     assert "script-src 'self';" in csp and "frame-ancestors 'none'" in csp and "unsafe-eval" not in csp
     assert page.headers["x-frame-options"] == "DENY" and page.headers["x-content-type-options"] == "nosniff"
-    assert page.headers["referrer-policy"] == "no-referrer"
+    assert page.headers["referrer-policy"] == "same-origin"  # no-referrer makes browsers send "Origin: null" on the login form
     assert "<script>" not in page.text and "<script>" not in client.get("/").text  # nothing inline for the CSP to block
     api = client.get("/api/troubleshoot/playbooks")
     assert api.headers["cache-control"] == "no-store"

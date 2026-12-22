@@ -38,10 +38,10 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.delenv("LLM_FALLBACK", raising=False)
 
 
-def wrapper(ollama, groq=None, gemini=None):
+def wrapper(ollama, groq=None, gemini=None, ollama_cloud=None):
     provider = BackupProvider(ollama)
-    provider._backups = {name: item for name, item in (("groq", groq), ("gemini", gemini)) if item}
-    for name in ("groq", "gemini"):
+    provider._backups = {name: item for name, item in (("ollama_cloud", ollama_cloud), ("groq", groq), ("gemini", gemini)) if item}
+    for name in ("ollama_cloud", "groq", "gemini"):
         provider._backups.setdefault(name, Fake(name, available=False))
     return provider
 
@@ -51,7 +51,7 @@ MESSAGES = [{"role": "system", "content": "You are a technician."},
 
 
 def test_fallback_order_and_off_switch(monkeypatch):
-    assert backup_order() == ["groq", "gemini"]
+    assert backup_order() == ["ollama_cloud", "groq", "gemini"]
     monkeypatch.setenv("LLM_FALLBACK", "gemini, groq, nonsense, gemini")
     assert backup_order() == ["gemini", "groq"]
     monkeypatch.setenv("LLM_FALLBACK", "off")
@@ -211,10 +211,17 @@ def test_threat_findings_hide_people_when_a_backup_answers(monkeypatch):
 
 
 def test_gemini_does_not_review_a_diagnosis_it_wrote(monkeypatch):
+    """The reviewer is told who wrote the diagnosis, so Gemini is left out and only a stand-in may check it."""
     from backend import ai_verifier
     from backend.agent_brain import planner
+    from backend.agent_brain.executor import Target
+    monkeypatch.setattr(planner.session_store, "update_session", lambda session_id, **fields: None)
+    monkeypatch.setattr(planner.session_store, "add_step", lambda *a, **k: {})
+    monkeypatch.setattr(planner.events, "publish", lambda session_id, event: None)
     monkeypatch.setattr(ai_verifier, "enabled", lambda: True)
-    monkeypatch.setattr(ai_verifier, "verify", lambda *args, **kwargs: pytest.fail("Gemini must not review its own answer"))
-    report = {"ai": {"provider": "gemini", "backup_for": "ollama"}, "root_cause": "disk full"}
-    result = asyncio.run(planner._second_opinion("s1", None, "slow", report, [], [], None))
-    assert result == (report, [])
+    asked = []
+    monkeypatch.setattr(ai_verifier, "verify", lambda *args, answered_by=None, **kwargs: asked.append(answered_by))  # no reviewer answered
+    report = {"ai": {"provider": "gemini", "backup_for": "ollama"}, "root_cause": "disk full", "confidence": "medium"}
+    shown, found = asyncio.run(planner._second_opinion("s1", Target("dev1", "Windows", "pc", "online"), "slow", report, [], [], None))
+    assert asked == ["gemini"] and shown is report and found == [] and "second_opinion" not in shown
+    assert "gemini" not in ai_verifier.reviewers("gemini") and ai_verifier.reviewers("groq") == ["gemini", "ollama_cloud"]

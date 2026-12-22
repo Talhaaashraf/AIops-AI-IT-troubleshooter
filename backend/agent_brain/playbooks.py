@@ -214,6 +214,59 @@ def match_playbook(issue):
     return best
 
 
+# Meaning match (decision board gate 0): for a complaint that shares no words with any playbook ("net nahi chal
+# raha", "awaaz nahi aa rahi"), the local embedding model compares it with each playbook's description. Only
+# complaints are candidates: the performance test and the check-up are asked for by name. A match must be close
+# (PLAYBOOK_MEANING_MIN) and clearly ahead of the runner-up (PLAYBOOK_MEANING_MARGIN); otherwise the general
+# checks run, as before. Both numbers come from backend/learning/vector_eval.py, not guesses.
+MEANING_CANDIDATES = [item for item in PLAYBOOKS if item["id"] not in ("performance", "full_checkup")]
+DEFAULT_MEANING_MIN = 0.62
+DEFAULT_MEANING_MARGIN = 0.03
+_meaning_cache = {}  # embedding model -> playbook vectors, in MEANING_CANDIDATES order
+
+
+def _env_float(name, default, low, high):
+    import os
+    try:
+        return min(high, max(low, float(os.getenv(name, default))))
+    except ValueError:
+        return default
+
+
+def meaning_text(item):
+    return f"{item['title']}. {item['issue']}"
+
+
+def meaning_scores(issue):
+    """[(playbook, similarity)] best first, or [] when the embedding model is unavailable."""
+    from ..learning import vectors
+    if not str(issue or "").strip():
+        return []
+    model = vectors.model()
+    cached = _meaning_cache.get(model)
+    texts = [issue] if cached else [issue] + [meaning_text(item) for item in MEANING_CANDIDATES]
+    embedded = vectors.embed(texts)
+    if not embedded:
+        return []
+    query, candidates = embedded[0], cached or embedded[1:]
+    if not cached:
+        _meaning_cache[model] = candidates
+    return sorted(((item, vectors.cosine(query, vector)) for item, vector in zip(MEANING_CANDIDATES, candidates)), key=lambda pair: pair[1], reverse=True)
+
+
+def match_by_meaning(issue):
+    """(playbook, similarity) when one common problem is clearly closest in meaning, else (None, best similarity)."""
+    scores = meaning_scores(issue)
+    if not scores:
+        return None, None
+    (best, top), runner_up = scores[0], (scores[1][1] if len(scores) > 1 else 0.0)
+    minimum = _env_float("PLAYBOOK_MEANING_MIN", DEFAULT_MEANING_MIN, 0.3, 0.99)
+    margin = _env_float("PLAYBOOK_MEANING_MARGIN", DEFAULT_MEANING_MARGIN, 0.0, 0.5)
+    if top >= minimum and top - runner_up >= margin:
+        return best, round(top, 4)
+    return None, round(top, 4)
+
+
 def baseline_tools(playbook, os_type):
     """system_overview first, then the playbook's tools that apply to this OS, de-duplicated."""
     entries = [("system_overview", {}, ANY)] + (playbook["tools"] if playbook else GENERAL_TOOLS)

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AIops · AI IT Troubleshooter</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%235b8cff'/%3E%3Cpath d='M16 6l8 3v6c0 5-3.4 9.4-8 11-4.6-1.6-8-6-8-11V9z' fill='white'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css?v=20261221">
+  <link rel="stylesheet" href="/static/style.css?v=20261222">
   <script src="/static/theme.js?v=20261221"></script>
 </head>
 <body>
@@ -83,7 +83,16 @@
               <small>Runs locally in Ollama. Switching frees the old model's memory, then loads the new one.</small>
             </div>
             <div id="model-list" class="model-list"><p class="soft-label">Loading models...</p></div>
+            <form id="hf-model-form" class="hf-model-form">
+              <label for="hf-model-name"><small>Add a GGUF model from Hugging Face (checked on the Hub first)</small></label>
+              <div class="hf-model-row"><input id="hf-model-name" class="field-input" maxlength="200" placeholder="hf.co/owner/repo:Q4_K_M" autocomplete="off"><button class="ghost-button" type="submit">Check and download</button></div>
+            </form>
             <p id="model-panel-status" class="model-panel-status" role="status"></p>
+            <div class="ai-brain">
+              <strong>AI brain chain</strong>
+              <small>Who answers, in order. Each backup is used only when the ones above it cannot answer; private data is masked before any cloud AI.</small>
+              <div id="ai-brain-list" class="ai-brain-list"><p class="soft-label">Loading...</p></div>
+            </div>
           </div>
         </div>
         <span id="last-updated" class="timestamp">Waiting for telemetry</span>
@@ -693,8 +702,8 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=20261221b"></script>
+  <script src="/static/app.js?v=20261222"></script>
   <script src="/static/workbench.js?v=20261105"></script>
-  <script src="/static/threat_intelligence.js?v=20261122"></script>
+  <script src="/static/threat_intelligence.js?v=20261222b"></script>
 </body>
 </html>

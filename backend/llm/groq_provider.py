@@ -59,10 +59,19 @@ class GroqProvider:
         now = time.time()
         with self._lock:
             ready = sum(1 for key in keys if self._resting.get(key, 0) <= now)
-        available = bool(keys)
-        message = (f"Groq ready ({ready} of {len(keys)} key(s) ready)" if available
-                   else "Set GROQ_API_KEY or GROQ_API_KEYS in .env (or switch to LLM_PROVIDER=ollama)")
-        return {"available": available, "provider": self.name, "model": self.model, "keys": len(keys), "keys_ready": ready, "message": message}
+            waits = [self._resting.get(key, 0) - now for key in keys]
+        # Every key resting (rate limited or rejected) means no answer can come now: report it, so the backup chain
+        # moves on to the next AI instead of a call that is certain to fail.
+        available = ready > 0
+        state = "ready" if available else "resting" if keys else "off"
+        if available:
+            message = f"Groq ready ({ready} of {len(keys)} key(s) ready)"
+        elif keys:
+            message = f"Every Groq key is resting after a rate limit or rejection; ready again in {max(1, round(min(waits)))}s"
+        else:
+            message = "Set GROQ_API_KEY or GROQ_API_KEYS in .env (or switch to LLM_PROVIDER=ollama)"
+        return {"available": available, "provider": self.name, "model": self.model, "keys": len(keys), "keys_ready": ready, "state": state,
+                "retry_in_seconds": 0 if available or not keys else max(1, round(min(waits))), "message": message}
 
     def is_available(self):
         return self.status()["available"]

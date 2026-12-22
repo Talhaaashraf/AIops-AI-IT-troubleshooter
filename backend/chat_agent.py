@@ -226,11 +226,12 @@ async def run_turn(turn):
 
 
 async def _second_opinion(turn, answer, notes=""):
-    """Optional review loop. Gemini checks the answer against the checks just run; when it disagrees, the local AI
-    writes the answer once more with Gemini's points and Gemini checks that one. Gemini never gates or runs the fix
-    card: the local AI's answer (and its card) is what the user gets. Returns the answer to show."""
-    if turn.get("answered_by") == "gemini" or not await asyncio.to_thread(ai_verifier.enabled):
-        return answer  # off, or Gemini wrote this answer itself (as the backup AI): it does not review its own answer
+    """Optional review loop. A reviewer (Gemini, or a stand-in when Gemini cannot or wrote the answer itself) checks the
+    answer against the checks just run; when it disagrees, the local AI writes the answer once more with its points and
+    the reviewer checks that one. The reviewer never gates or runs the fix card: the local AI's answer (and its card) is
+    what the user gets. Returns the answer to show."""
+    if not await asyncio.to_thread(ai_verifier.enabled):
+        return answer
     evidence = [{"check": tool_id, "args": args, "summary": result.get("summary"), "data": result.get("data")}
                 for tool_id, args, result in turn["evidence"]] or {"device_context": turn["context"]}
 
@@ -238,12 +239,12 @@ async def _second_opinion(turn, answer, notes=""):
         local = {**current, "proposed_fix": (turn.get("proposal") or {}).get("title")}
         try:
             return await asyncio.to_thread(ai_verifier.verify, kind, turn["message"], evidence, local,
-                                           (turn["target"].label, turn["device_id"]), turn["specialist"]["id"])
+                                           (turn["target"].label, turn["device_id"]), turn["specialist"]["id"], answered_by=turn.get("answered_by"))
         except Exception:
             logger.exception("Chat turn %s: second opinion failed", turn["turn_id"])
             return None
 
-    turn["phase"] = "Gemini is checking the answer"
+    turn["phase"] = "A second AI is checking the answer"
     opinion = await check("chat", answer)
     if ai_verifier.needs_revision(opinion):
         first, first_proposal = answer, turn.get("proposal")
@@ -259,10 +260,10 @@ async def _second_opinion(turn, answer, notes=""):
             turn["review"] = ai_verifier.review_record(opinion, False, note="The AI could not write a revised answer; this is its first answer.")
             turn["second_opinion"] = opinion
             return first
-        turn["phase"] = "Gemini is checking the revised answer"
+        turn["phase"] = "A second AI is checking the revised answer"
         again = await check("chat" + ai_verifier.REVISED, answer)
         turn["review"] = ai_verifier.review_record(opinion, True, first.get("plain_explanation"))
-        opinion = again or {**opinion, "state": "unavailable", "reason": "Gemini could not check the revised answer."}
+        opinion = again or {**opinion, "state": "unavailable", "reason": "The reviewer could not check the revised answer."}
     turn["second_opinion"] = opinion
     return answer
 

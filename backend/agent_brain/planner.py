@@ -43,9 +43,10 @@ from ..llm.base import loads_lenient
 from ..llm.brain import BRAIN_PRINCIPLES, MAX_SOLUTIONS, MIN_SOLUTIONS
 from ..server_identity import is_container_target, server_device
 from ..workers import ai_gate, diagnosis_limit, diagnosis_slots, run_ai
-from . import events, findings, knowledge, session_store, specialists
+from . import decision_board, events, findings, knowledge, session_store, specialists
 from .executor import execute, resolve_target
-from .playbooks import baseline_phases, filter_relevant_fixes, get_playbook, is_complaint, match_playbook, playbook_tips, relevant_fixes
+from .playbooks import (baseline_phases, filter_relevant_fixes, get_playbook, is_complaint, match_by_meaning, match_playbook, playbook_tips,
+                        relevant_fixes)
 
 logger = logging.getLogger(__name__)
 
@@ -885,6 +886,24 @@ async def run_diagnosis(session_id, mode=None, preset_evidence=None):
     await learn_from(session_id)
 
 
+async def intake_playbook(picked_id, issue):
+    """Gate 0 (decision board): (playbook, {"source", "similarity"}) or (None, None). The user's pick first, then the
+    keyword match, then a match by meaning with the local embedding model (a complaint that shares no words with any
+    playbook, e.g. Roman Urdu). Nothing leaves the server for the meaning match."""
+    picked = get_playbook(picked_id)
+    if picked:
+        return picked, {"source": "picked"}
+    matched = match_playbook(issue)
+    if matched:
+        return matched, {"source": "keywords"}
+    try:
+        meaning, similarity = await asyncio.to_thread(match_by_meaning, issue)
+    except Exception:  # the meaning match is a bonus; the general checks still run without it
+        logger.debug("Playbook meaning match failed", exc_info=True)
+        return None, None
+    return (meaning, {"source": "meaning", "similarity": similarity}) if meaning else (None, None)
+
+
 def _record_preset(session_id, preset_evidence):
     """Show checks that ran before the session as its steps, so the session view and the AI see them."""
     evidence = []
@@ -915,7 +934,10 @@ async def _diagnose(session, target, mode, preset_evidence=None):
     if mode != "instant" and not ai_gate().locked() and not measuring_the_ai_host:
         warm_up = asyncio.create_task(run_ai(_warm_up))
 
-    playbook = get_playbook(session.get("playbook_id")) or match_playbook(issue)
+    playbook, intake = await intake_playbook(session.get("playbook_id"), issue)
+    if intake and intake.get("source") == "meaning":
+        _think(session_id, f"No common problem shares words with the complaint; by meaning it is '{playbook['title']}' "
+                           f"(similarity {intake['similarity']:.2f}).")
     specialist = specialists.route(playbook)
     _think(session_id, f"Handled by the {specialist['name']} (same AI brain, its own instructions and checks).")
     if preset_evidence:
@@ -936,10 +958,13 @@ async def _diagnose(session, target, mode, preset_evidence=None):
     def complete(report, similar, found):
         """The same grounding for a first and a revised AI diagnosis: rules check the root cause and the fixes."""
         report = ground_root_cause(report, playbook, found, evidence)
+        decision_board.cap_for_evidence(report, evidence)
+        report["grounded_confidence"] = report["confidence"]  # before the review (decision board's confidence trail)
         report = add_learned_fixes(report, learned_fixes, target.os_type)
         report = add_rule_fixes(report, found, target.os_type)
         report["proposed_fixes"] = ground_fixes(filter_relevant_fixes(report["proposed_fixes"], playbook), report, found, playbook)
-        report["similar_cases"] = [{"session_id": case["session_id"], "issue": case["issue"][:160], "root_cause": (case.get("effective_root_cause") or "")[:240], "outcome": case["outcome"]} for case in similar]
+        report["similar_cases"] = [{"session_id": case["session_id"], "issue": case["issue"][:160], "root_cause": (case.get("effective_root_cause") or "")[:240],
+                                    "outcome": case["outcome"], "match": case.get("match")} for case in similar]
         report["quick_findings"] = found
         report["mode"] = mode
         report["playbook_id"] = (playbook or {}).get("id")
@@ -969,6 +994,7 @@ async def _diagnose(session, target, mode, preset_evidence=None):
             report["fleet"] = None
     total = time.perf_counter() - started
     report["timing"] = {"evidence_seconds": round(evidence_seconds, 1), "ai_seconds": round(total - evidence_seconds, 1), "total_seconds": round(total, 1)}
+    report["decision_board"] = decision_board.build(report, playbook=playbook, intake=intake, evidence=evidence, found=found, learned=learned_fixes, note=note)
     session_store.update_session(session_id, status="diagnosed", report=report)
     await asyncio.to_thread(_record_diagnosis, session, target, report, found)
     events.publish(session_id, {"type": "report", "report": report})
@@ -980,30 +1006,49 @@ def _diagnosis_answer(report):
             "proposed_fixes": [fix.get("title") or fix.get("tool_id") for fix in report.get("proposed_fixes") or [] if isinstance(fix, dict)]}
 
 
+def _answered_by(report):
+    """The AI that wrote a diagnosis (None when the rules wrote it): it never reviews itself."""
+    ai = report.get("ai") or {}
+    return None if ai.get("fallback") else ai.get("provider")
+
+
 async def _second_opinion(session_id, target, issue, report, found, evidence, playbook, revise=None):
-    """Optional review loop (off unless Gemini is enabled in settings). Gemini checks the local AI's diagnosis against
-    the same evidence. When it disagrees, `revise` has the local AI write the diagnosis once more with Gemini's points,
-    and Gemini checks that one. The local AI's answer is always the one shown; Gemini never gates or runs a fix.
-    Returns (report, found) to show."""
-    if not report.get("ai") or report["ai"].get("provider") == "gemini" or not await asyncio.to_thread(ai_verifier.enabled):
-        return report, found  # off, or Gemini wrote this diagnosis itself (as the backup AI): it does not review its own answer
-    _think(session_id, "Asking Gemini to check this diagnosis (device names are masked).")
-    _publish_status(session_id, "running", "Gemini is checking the diagnosis")
+    """Optional review loop, gate 5 of the decision board (off unless the second opinion is on in settings). A second AI
+    (Gemini, or a stand-in when Gemini cannot answer or wrote the diagnosis) checks it against the same evidence, but
+    only when it matters (decision_board.review_reason). When it disagrees, `revise` has the local AI write the
+    diagnosis once more with the reviewer's points, and the reviewer checks that one. The local AI's answer is always
+    the one shown; the reviewer can only lower confidence and never gates or runs a fix. Returns (report, found)."""
+    if not report.get("ai"):
+        report["review_gate"] = {"state": "skipped", "reason": "Instant mode: there is no AI answer to check."}
+        return report, found
+    if not await asyncio.to_thread(ai_verifier.enabled):
+        report["review_gate"] = {"state": "off", "reason": "Second opinion is off (turn it on for Gemini in Threat Intelligence settings)."}
+        return report, found
+    trigger = decision_board.review_reason(report)
+    if trigger is None:
+        report["review_gate"] = {"state": "not_needed", "reason": "Not needed: high confidence backed by the checks, written by the local AI, "
+                                                                  "and no solution would change the device."}
+        return report, found
+    _think(session_id, f"Asking a second AI to check this diagnosis because {trigger} (device names are masked).")
+    _publish_status(session_id, "running", "A second AI is checking the diagnosis")
     names, specialist_id = (target.label, target.device_id), (report.get("specialist") or {}).get("id")
 
     async def check(kind, answer_report, answer_found):
         evidence_view = {"findings": findings.findings_block(answer_found, playbook), "checks": evidence_digest(evidence)}
         try:
-            return await asyncio.to_thread(ai_verifier.verify, kind, issue, evidence_view, _diagnosis_answer(answer_report), names, specialist_id)
+            return await asyncio.to_thread(ai_verifier.verify, kind, issue, evidence_view, _diagnosis_answer(answer_report), names, specialist_id,
+                                           answered_by=_answered_by(answer_report))
         except Exception:
             logger.exception("Troubleshoot %s: second opinion failed", session_id)
             return None
 
     opinion = await check("diagnosis", report, found)
     if not opinion:
+        report["review_gate"] = {"state": "skipped", "reason": "No reviewer other than the AI that wrote the diagnosis was available."}
         return report, found
+    reviewer = ai_verifier.REVIEWER_NAMES.get(opinion.get("provider"), "The reviewer")
     if revise and not report["ai"].get("fallback") and ai_verifier.needs_revision(opinion):
-        _think(session_id, f"Gemini {'disagrees' if opinion['verdict'] == 'disagree' else 'partly agrees'}: {opinion.get('reason', '')[:300]} "
+        _think(session_id, f"{reviewer} {'disagrees' if opinion['verdict'] == 'disagree' else 'partly agrees'}: {opinion.get('reason', '')[:300]} "
                            "The local AI is re-examining the evidence.")
         revised = None
         try:
@@ -1011,15 +1056,20 @@ async def _second_opinion(session_id, target, issue, report, found, evidence, pl
         except Exception:  # the first diagnosis is still a good answer; a failed revision must not lose it
             logger.exception("Troubleshoot %s: revision after review failed", session_id)
         if revised and not (revised.get("ai") or {}).get("fallback"):
-            _publish_status(session_id, "running", "Gemini is checking the revised diagnosis")
+            _publish_status(session_id, "running", f"{reviewer} is checking the revised diagnosis")
             again = await check("diagnosis" + ai_verifier.REVISED, revised, revised_found)
             revised["review"] = ai_verifier.review_record(opinion, True, report.get("root_cause"))
             report, found = revised, revised_found
-            opinion = again or {**opinion, "state": "unavailable", "reason": "Gemini could not check the revised diagnosis."}
-            _think(session_id, "The local AI revised its diagnosis after Gemini's review.")
+            opinion = again or {**opinion, "state": "unavailable", "reason": "The reviewer could not check the revised diagnosis."}
+            _think(session_id, f"The local AI revised its diagnosis after {reviewer}'s review.")
         else:
             report["review"] = ai_verifier.review_record(opinion, False, note="The local AI could not write a revised diagnosis; this is its first answer.")
     report["second_opinion"] = opinion
+    report["review_gate"] = {"state": "ran", "reason": trigger}
+    decision_board.apply_review(report, opinion)
+    report["remaining_uncertainty"] = _remaining_uncertainty(report)
+    if report.get("needs_technician"):
+        _think(session_id, "The AIs still disagree on this evidence: confidence lowered to low, and a technician should decide.")
     await asyncio.to_thread(decision_log.record, "second_opinion", session_id, {
         "device": target.label, "device_id": target.device_id, "question": issue[:500], "provider": opinion.get("provider"), "model": opinion.get("model"),
         "state": opinion.get("state"), "verdict": opinion.get("verdict"), "summary": opinion.get("reason"), "review": report.get("review"),
@@ -1388,7 +1438,9 @@ def _record_diagnosis(session, target, report, found):
         "solutions": [{key: item.get(key) for key in ("title", "why", "steps", "risk", "tool_id", "source", "scope")} for item in report.get("solutions") or []],
         "findings": [item["title"] for item in found], "evidence": report.get("evidence"),
         "reasoning_summary": tail_at_sentence(report.get("reasoning"), 1500), "reasoning_source": report.get("reasoning_source"), "timing": report.get("timing"),
-        "second_opinion": (report.get("second_opinion") or {}).get("verdict"), "review": report.get("review"),
+        "second_opinion": (report.get("second_opinion") or {}).get("verdict"), "reviewer": (report.get("second_opinion") or {}).get("provider"),
+        "review": report.get("review"), "needs_technician": bool(report.get("needs_technician")),
+        "decision_board": decision_board.compact(report.get("decision_board")),
         "approved_by": None, "note": "Suggestions only: nothing was changed on the device.",
     })
 
