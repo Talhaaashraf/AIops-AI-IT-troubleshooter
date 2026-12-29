@@ -1,7 +1,7 @@
 """Pluggable LLM providers for the AIops technician and troubleshooting agent.
 
 LLM_PROVIDER=ollama (default, free, runs locally) or LLM_PROVIDER=groq. With Ollama, a backup (Ollama cloud, Groq,
-then Gemini) answers while Ollama is unavailable, with private data masked; see backup.py and LLM_FALLBACK.
+DeepSeek, then Gemini) answers while Ollama is unavailable, with private data masked; see backup.py and LLM_FALLBACK.
 
 All providers speak one normalized message format:
   {"role": "system" | "user", "content": str}
@@ -50,7 +50,7 @@ def answering_provider(provider=None):
 
 
 def is_cloud(name):
-    return name in ("ollama_cloud", "groq", "gemini")
+    return name in ("ollama_cloud", "groq", "deepseek", "gemini")
 
 
 __all__ = ["LLMDisconnectedError", "LLMModelError", "LLMTimeoutError", "LLMUnavailableError", "answering_provider", "get_provider", "is_cloud", "provider_name"]

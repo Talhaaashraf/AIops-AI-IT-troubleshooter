@@ -1,9 +1,9 @@
-"""Backup brain: when the local Ollama model is unavailable, Ollama cloud, then Groq, then Gemini answers instead.
+"""Backup brain: when the local Ollama model is unavailable, Ollama cloud, then Groq, then DeepSeek, then Gemini answers.
 
-Order and on/off: LLM_FALLBACK (default "ollama_cloud,groq,gemini"; "off" turns it off). A backup is used only when it
-is set up: Groq needs GROQ_API_KEY(S); Ollama cloud and Gemini need their key and recorded permission in Threat
-Intelligence settings (and their request budget applies). An Ollama cloud account without credits is skipped for an
-hour at a time. Ollama always comes first; a slow Ollama (timeout) is not replaced, only a missing one.
+Order and on/off: LLM_FALLBACK (default "ollama_cloud,groq,deepseek,gemini"; "off" turns it off). A backup is used only
+when it is set up: Groq needs GROQ_API_KEY(S); Ollama cloud, DeepSeek and Gemini need their key and recorded permission
+in Threat Intelligence settings (and their request budget applies). An account without credits (HTTP 402) is skipped
+for an hour at a time. Ollama always comes first; a slow Ollama (timeout) is not replaced, only a missing one.
 
 Before anything leaves the server, device names, users, IP and MAC addresses and e-mail addresses are masked. Every
 backup answer is saved with the masked messages (learning/cloud_answers.py) so the local model can be trained on them
@@ -19,8 +19,8 @@ import time
 from .base import LLMDisconnectedError, LLMTimeoutError, LLMUnavailableError
 
 logger = logging.getLogger(__name__)
-BACKUPS = ("ollama_cloud", "groq", "gemini")
-NAMES = {"ollama": "Local Ollama", "ollama_cloud": "Ollama cloud", "groq": "Groq", "gemini": "Gemini"}
+BACKUPS = ("ollama_cloud", "groq", "deepseek", "gemini")
+NAMES = {"ollama": "Local Ollama", "ollama_cloud": "Ollama cloud", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini"}
 _last = {}  # who answered the last AI call: {"provider", "model", "backup_for", "at"} (labels only, no content)
 _last_lock = threading.Lock()
 
@@ -36,8 +36,12 @@ def last_answer():
         return dict(_last) or None
 
 
-def make_backup(name):
-    """A fresh provider object for a backup name (also used for stand-in reviewers)."""
+def make_backup(name, role="backup"):
+    """A fresh provider object for a backup name (also used for stand-in reviewers; DeepSeek reviews with its own
+    model, so a reviewer asks for role="review")."""
+    if name == "deepseek":
+        from .deepseek_provider import DeepSeekProvider
+        return DeepSeekProvider(role=role)
     if name == "groq":
         from .groq_provider import GroqProvider
         return GroqProvider()

@@ -129,3 +129,27 @@ Tests for every phase: the provider order, 402 / 401 / 429 handling, masking bef
 To finish P0 and P4: free about 8 GB on C: (or compact Docker's `docker_data.vhdx`), then `docker compose up -d ollama`,
 `docker compose up model-init` with `OLLAMA_MODEL=qwen3:4b`, then run
 `docker compose exec -T sentinel python -m backend.learning.vector_eval` and `python -m backend.agent_brain.evaluate`.
+
+## 7. DeepSeek: reviewer and backup brain (2026-12-22)
+
+Why: every diagnosis showed "Second opinion: unavailable". Groq writes the answers and never reviews its own, Gemini
+answers 503 and Ollama cloud has no credits. DeepSeek is a different vendor and model family from Groq (gpt-oss) and
+the local Qwen, so its review is independent. The owner chose reviewer + backup, masked data only (hosted in China).
+
+| Job | Model (editable in its settings card) | How |
+|---|---|---|
+| Second opinion: the first stand-in reviewer when Gemini cannot answer or wrote the answer | `deepseek-v4-pro`, thinking on | `ai_verifier.STANDINS = ("deepseek", "ollama_cloud", "groq")`, `SECOND_OPINION_STANDINS` default `deepseek,ollama_cloud,groq`. About $0.01 per review |
+| Backup brain after Groq | `deepseek-flash`, thinking off with tools | `LLM_FALLBACK` default `ollama_cloud,groq,deepseek,gemini`. About $0.002 per diagnosis |
+| Training export | not used | Its answers stay out of `cloud_answers.TRAINABLE` until its licence and terms are checked |
+
+- Key vault: `deepseek` is an AI account in `intelligence.py` (encrypted key, recorded permission, 20/min and 500/day per
+  key, never files). HTTP 402 = no balance: skipped for an hour. "Test connection" calls the free `GET /user/balance`.
+- Provider: `backend/llm/deepseek_provider.py` (`role="review"` or `"backup"`). API rules checked on
+  api-docs.deepseek.com: with tools the API needs `reasoning_content` sent back on every later turn, so tool requests
+  run without thinking. JSON mode needs the word "json" in the prompt and may return blank content (retried once
+  without it).
+- UI: "DeepSeek (reviewer + backup AI)" card in Threat Intelligence settings (two model ids); DeepSeek in the AI brain
+  chain, the reviewer names and the backup label. Assets `20261222c`.
+- Tests: 9 in `tests/test_deepseek.py`; the order lists in `tests/test_backup_ai.py` and `tests/test_backup_ai_keys.py`.
+- Live check needs the owner first: rotate the key (it was shown once in a chat), top up the balance, enter the new key
+  in the DeepSeek card (not `.env`), then press Test connection.

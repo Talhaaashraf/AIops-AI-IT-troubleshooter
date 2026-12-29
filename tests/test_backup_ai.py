@@ -41,7 +41,7 @@ def isolated(tmp_path, monkeypatch):
 def wrapper(ollama, groq=None, gemini=None, ollama_cloud=None):
     provider = BackupProvider(ollama)
     provider._backups = {name: item for name, item in (("ollama_cloud", ollama_cloud), ("groq", groq), ("gemini", gemini)) if item}
-    for name in ("ollama_cloud", "groq", "gemini"):
+    for name in ("ollama_cloud", "groq", "deepseek", "gemini"):
         provider._backups.setdefault(name, Fake(name, available=False))
     return provider
 
@@ -51,7 +51,7 @@ MESSAGES = [{"role": "system", "content": "You are a technician."},
 
 
 def test_fallback_order_and_off_switch(monkeypatch):
-    assert backup_order() == ["ollama_cloud", "groq", "gemini"]
+    assert backup_order() == ["ollama_cloud", "groq", "deepseek", "gemini"]
     monkeypatch.setenv("LLM_FALLBACK", "gemini, groq, nonsense, gemini")
     assert backup_order() == ["gemini", "groq"]
     monkeypatch.setenv("LLM_FALLBACK", "off")
@@ -224,4 +224,4 @@ def test_gemini_does_not_review_a_diagnosis_it_wrote(monkeypatch):
     report = {"ai": {"provider": "gemini", "backup_for": "ollama"}, "root_cause": "disk full", "confidence": "medium"}
     shown, found = asyncio.run(planner._second_opinion("s1", Target("dev1", "Windows", "pc", "online"), "slow", report, [], [], None))
     assert asked == ["gemini"] and shown is report and found == [] and "second_opinion" not in shown
-    assert "gemini" not in ai_verifier.reviewers("gemini") and ai_verifier.reviewers("groq") == ["gemini", "ollama_cloud"]
+    assert "gemini" not in ai_verifier.reviewers("gemini") and ai_verifier.reviewers("groq") == ["gemini", "deepseek", "ollama_cloud"]

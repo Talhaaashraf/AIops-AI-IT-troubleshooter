@@ -1280,7 +1280,7 @@ function secondOpinionHtml(op, review) {
     <p>${escapeHtml(op.reason)}</p>${concerns}<small class="soft-label">${escapeHtml(op.note || 'Second opinion only.')}</small></div>${reviewed}`;
 }
 
-const REVIEWER_NAMES = { gemini: 'Gemini', ollama_cloud: 'Ollama cloud', groq: 'Groq' };
+const REVIEWER_NAMES = { gemini: 'Gemini', deepseek: 'DeepSeek', ollama_cloud: 'Ollama cloud', groq: 'Groq' };
 
 function reviewHtml(review) {
   if (!review) return '';
@@ -1293,7 +1293,7 @@ function reviewHtml(review) {
     ${review.previous_answer ? `<p>First answer: ${escapeHtml(review.previous_answer)}</p>` : ''}</details>`;
 }
 
-const BACKUP_AI_NAMES = { ollama_cloud: 'Ollama cloud', groq: 'Groq', gemini: 'Gemini' };
+const BACKUP_AI_NAMES = { ollama_cloud: 'Ollama cloud', groq: 'Groq', deepseek: 'DeepSeek', gemini: 'Gemini' };
 
 function backupAiLabel(provider) {
   // Ollama was unavailable, so a cloud AI answered on masked data; the answer is saved to train the local model.

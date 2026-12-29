@@ -10,7 +10,9 @@ checks that answer. The local model decides: the evidence wins over the reviewer
 
 Stand-ins: with the second opinion on, a backup AI reviews instead when Gemini cannot answer (busy, budget used up) or
 when Gemini wrote the answer itself as the backup brain. The reviewer is never the AI that wrote the answer.
-SECOND_OPINION_STANDINS (default "ollama_cloud,groq"; "off" turns stand-ins off) sets which ones and in what order.
+SECOND_OPINION_STANDINS (default "deepseek,ollama_cloud,groq"; "off" turns stand-ins off) sets which ones and in
+what order. DeepSeek reviews with its reviewer model (deepseek-v4-pro, thinking on); it answers as a backup brain with
+its cheaper backup model.
 """
 import json
 import logging
@@ -26,8 +28,8 @@ from . import security_store as store
 
 logger = logging.getLogger(__name__)
 PROVIDER = "gemini"
-STANDINS = ("ollama_cloud", "groq")
-REVIEWER_NAMES = {"gemini": "Gemini", "ollama_cloud": "Ollama cloud", "groq": "Groq"}
+STANDINS = ("deepseek", "ollama_cloud", "groq")
+REVIEWER_NAMES = {"gemini": "Gemini", "deepseek": "DeepSeek", "ollama_cloud": "Ollama cloud", "groq": "Groq"}
 STANDIN_TIMEOUT_SECONDS = 90  # a review must not hold a diagnosis for a large cloud model's full answer time
 VERDICTS = ("agree", "partly", "disagree")
 MAX_PROMPT_CHARS = 20000
@@ -113,9 +115,12 @@ def reviewers(answered_by=None):
 
 
 def _standin(name):
-    """The shared backup object when the app uses the backup chain (keeps Groq's rate-limit state), else a new one."""
+    """The shared backup object when the app uses the backup chain (keeps Groq's rate-limit state), else a new one.
+    DeepSeek always gets its own reviewer-role object: the shared one answers with the backup model."""
     from .llm import get_provider
     from .llm.backup import make_backup
+    if name == "deepseek":
+        return make_backup(name, role="review")
     try:
         shared = getattr(type(get_provider()), "backup", None)
         provider = shared(get_provider(), name) if callable(shared) else None

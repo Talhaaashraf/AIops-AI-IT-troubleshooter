@@ -18,15 +18,19 @@ from . import intelligence_secrets as vault
 PROVIDERS = {"virustotal": "https://www.virustotal.com/api/v3", "hybrid_analysis": "https://hybrid-analysis.com/api/v2"}  # www. now answers 301 to here
 # Second-opinion AI: same keys, permission and budget handling, but it never looks up files or receives samples.
 VERIFIERS = {"gemini": "https://generativelanguage.googleapis.com/v1beta"}
-# Backup-AI accounts: Ollama's cloud models (a backup brain and a stand-in reviewer) and the Hugging Face Hub (model
-# downloads). Same encrypted keys, recorded permission and request budget; neither ever receives files.
-AI_ACCOUNTS = {"ollama_cloud": "https://ollama.com", "huggingface": "https://huggingface.co"}
+# Backup-AI accounts: Ollama's cloud models and DeepSeek (backup brains and stand-in reviewers) and the Hugging Face
+# Hub (model downloads). Same encrypted keys, recorded permission and request budget; none ever receives files.
+AI_ACCOUNTS = {"ollama_cloud": "https://ollama.com", "deepseek": "https://api.deepseek.com", "huggingface": "https://huggingface.co"}
 ENDPOINTS = {**PROVIDERS, **VERIFIERS, **AI_ACCOUNTS}
 NO_FILES = {**VERIFIERS, **AI_ACCOUNTS}
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 MODEL_PATTERN = re.compile(r"gemini-[a-z0-9][a-z0-9.\-]{0,60}")
 DEFAULT_OLLAMA_CLOUD_MODEL = "gpt-oss:120b"  # in Ollama's cloud list with tool calling and thinking (checked 2026-12-22)
 OLLAMA_MODEL_PATTERN = re.compile(r"[a-z0-9][a-z0-9._\-]{0,60}(?::[a-z0-9][a-z0-9._\-]{0,40})?")
+# DeepSeek (checked 2026-12-22 on api-docs.deepseek.com): the pro model reviews, the cheap flash model is a backup brain.
+DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-pro"
+DEFAULT_DEEPSEEK_BACKUP_MODEL = "deepseek-flash"
+DEEPSEEK_MODEL_PATTERN = re.compile(r"deepseek-[a-z0-9][a-z0-9.\-]{0,60}")
 NO_CREDITS_REST_SECONDS = 3600  # after "no credits" (HTTP 402) a backup is skipped for an hour instead of failing every call
 _lock = threading.RLock()
 _lookup_locks = [threading.RLock() for _ in range(64)]
@@ -58,15 +62,22 @@ def policy(provider):
     elif provider == "ollama_cloud":
         # Paid usage: a cap protects the credits. A diagnosis is one to three calls.
         defaults.update(per_minute=10, per_day=200, model=DEFAULT_OLLAMA_CLOUD_MODEL)
+    elif provider == "deepseek":
+        # Paid usage (about $0.01 per review, $0.002 per backup diagnosis): the cap protects the balance.
+        defaults.update(per_minute=20, per_day=500, model=DEFAULT_DEEPSEEK_MODEL, backup_model=DEFAULT_DEEPSEEK_BACKUP_MODEL)
     elif provider == "huggingface":
         defaults.update(per_minute=20, per_day=500)
     return {**defaults, **store.state_get("provider:" + provider, {})}
 
 
-def model_id(provider):
-    """The model an AI account uses (the saved id, else its default)."""
+MODEL_DEFAULTS = {"gemini": DEFAULT_GEMINI_MODEL, "ollama_cloud": DEFAULT_OLLAMA_CLOUD_MODEL, "deepseek": DEFAULT_DEEPSEEK_MODEL}
+
+
+def model_id(provider, field="model"):
+    """The model an AI account uses (the saved id, else its default). DeepSeek also has a "backup_model"."""
     rules = policy(provider)
-    return rules.get("model") or (DEFAULT_GEMINI_MODEL if provider in VERIFIERS else DEFAULT_OLLAMA_CLOUD_MODEL)
+    default = DEFAULT_DEEPSEEK_BACKUP_MODEL if field == "backup_model" else MODEL_DEFAULTS.get(provider, DEFAULT_OLLAMA_CLOUD_MODEL)
+    return rules.get(field) or default
 
 
 def out_of_credits(provider):
@@ -166,6 +177,13 @@ def configure(provider, payload):
             if not OLLAMA_MODEL_PATTERN.fullmatch(model):
                 raise HTTPException(400, "Model must be an Ollama cloud model id, for example gpt-oss:120b")
             rules["model"] = model
+        if provider == "deepseek":
+            for field, default in (("model", DEFAULT_DEEPSEEK_MODEL), ("backup_model", DEFAULT_DEEPSEEK_BACKUP_MODEL)):
+                if field in payload:
+                    model = str(payload[field] or "").strip().lower() or default
+                    if not DEEPSEEK_MODEL_PATTERN.fullmatch(model):
+                        raise HTTPException(400, f"{field} must be a DeepSeek model id, for example {default}")
+                    rules[field] = model
         if rules["enabled"] and not rules["business_authorized"]:
             raise HTTPException(400, "Record provider permission for this business workflow before enabling it")
         for name, maximum in (("per_minute", 100), ("per_day", 100000)):
@@ -365,11 +383,12 @@ def _send(provider, method, path, key, slot, rotate, kwargs):
         if provider in VERIFIERS and response.status_code == 404:
             store.state_set("connection:" + provider, {**store.state_get("connection:" + provider, {}), "state": "unavailable", "checked_at": time.time()})
             raise HTTPException(502, "Gemini does not know this model id; check the model name in its settings")
-        if provider in AI_ACCOUNTS and response.status_code in (400, 404):
+        if provider in AI_ACCOUNTS and response.status_code in (400, 404, 422):
             # The account works; this request or model id was refused. The reason is short (never request content).
             try:
-                reason = str((response.json() or {}).get("error") or "")[:200]
-            except ValueError:
+                error = (response.json() or {}).get("error") or ""
+                reason = str(error.get("message") or "" if isinstance(error, dict) else error)[:200]
+            except (ValueError, AttributeError):
                 reason = ""
             raise HTTPException(404 if response.status_code == 404 else 400, f"The provider refused the request: {reason or response.status_code}")
         if not 200 <= response.status_code < 300:
@@ -489,12 +508,23 @@ def test_connection(provider: str):
 
 
 def test_ai_account(provider):
-    """Settings "Test connection" for Ollama cloud and Hugging Face: one tiny call. Shaped like a finished lookup job."""
+    """Settings "Test connection" for the AI accounts: one tiny call. Shaped like a finished lookup job."""
     try:
         if provider == "huggingface":
             account = request(provider, "GET", "/api/whoami-v2") or {}
             token = (account.get("auth") or {}).get("accessToken") or {}
             detail, state = f"Hugging Face accepted the token ({token.get('role') or 'unknown'} token). Model downloads work; hosted inference needs credits on the account.", "completed"
+        elif provider == "deepseek":
+            # The balance call is free (no tokens) and proves the key; a zero balance means every chat call answers 402.
+            store.state_set("connection:" + provider, {"state": "untested"})
+            balance = request(provider, "GET", "/user/balance") or {}
+            totals = ", ".join(f"{item.get('total_balance')} {item.get('currency')}" for item in balance.get("balance_infos") or [] if isinstance(item, dict))
+            if balance.get("is_available"):
+                detail, state = f"DeepSeek accepted the key; balance {totals or 'available'}. Reviewer {model_id(provider)}, backup {model_id(provider, 'backup_model')}.", "completed"
+            else:
+                store.state_set("connection:" + provider, {"state": "no_credits", "checked_at": time.time(), "http_status": 402})
+                detail, state = (f"The key works, but the balance is {totals or 'empty'} (top up on platform.deepseek.com). Until then DeepSeek is "
+                                 "skipped and checked again every hour."), "failed"
         else:
             model = model_id(provider)
             store.state_set("connection:" + provider, {"state": "untested"})  # a test always tries again, even while resting
@@ -503,7 +533,8 @@ def test_ai_account(provider):
             detail, state = f"Ollama cloud answered with model {model}.", "completed"
     except HTTPException as error:
         state = "failed"
-        detail = (f"The key works, but the account has no credits or plan (ollama.com/plans). Until then this backup is skipped "
+        where = "platform.deepseek.com" if provider == "deepseek" else "ollama.com/plans"
+        detail = (f"The key works, but the account has no credits or plan ({where}). Until then this backup is skipped "
                   f"and checked again every hour." if error.status_code == 402 else f"{provider} test failed: {error.detail}")
     store.audit("provider_test", provider=provider, state=state)
     return {"job_id": None, "provider": provider, "state": state, "result": {"detail": detail}}

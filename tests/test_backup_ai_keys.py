@@ -162,7 +162,7 @@ def test_groq_reports_unavailable_while_every_key_rests(monkeypatch):
 
 @pytest.fixture
 def reviewers_setup(monkeypatch):
-    stand_ins = {"ollama_cloud": Fake("ollama_cloud", available=False), "groq": Fake("groq")}
+    stand_ins = {"deepseek": Fake("deepseek", available=False), "ollama_cloud": Fake("ollama_cloud", available=False), "groq": Fake("groq")}
     monkeypatch.setattr(ai_verifier, "enabled", lambda: True)
     monkeypatch.setattr(ai_verifier, "_standin", lambda name: stand_ins[name])
     monkeypatch.delenv("SECOND_OPINION_STANDINS", raising=False)
@@ -184,7 +184,7 @@ def test_the_author_never_reviews_itself_and_unset_stand_ins_stay_quiet(monkeypa
     opinion = ai_verifier.verify("chat", "q", {}, {"a": 1}, answered_by="gemini")
     assert opinion["provider"] == "groq" and opinion["stand_in_reason"] == "Gemini wrote this answer itself"
     # Groq wrote it, Ollama cloud is not set up and Gemini wrote nothing: only Gemini may review; Groq never.
-    assert ai_verifier.reviewers("groq") == ["gemini", "ollama_cloud"]
+    assert ai_verifier.reviewers("groq") == ["gemini", "deepseek", "ollama_cloud"]
     reviewers_setup["groq"].available = False
     assert ai_verifier.verify("chat", "q", {}, {}, answered_by="gemini") is None  # nobody else could review
     monkeypatch.setenv("SECOND_OPINION_STANDINS", "off")

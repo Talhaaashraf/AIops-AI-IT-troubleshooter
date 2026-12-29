@@ -2,10 +2,14 @@
 (() => {
   const providers = {virustotal: 'VirusTotal', hybrid_analysis: 'Hybrid Analysis'};
   // Gemini is a second-opinion AI: it checks the local model's answers. Ollama cloud is a backup brain (and a stand-in
-  // reviewer); Hugging Face is used for model downloads. Same key handling; none of them ever gets files.
-  const cards = {...providers, gemini: 'Gemini (second opinion)', ollama_cloud: 'Ollama cloud (backup AI)', huggingface: 'Hugging Face (model downloads)'};
+  // reviewer); DeepSeek is the first stand-in reviewer and a backup brain after Groq; Hugging Face is used for model
+  // downloads. Same key handling; none of them ever gets files.
+  const cards = {...providers, gemini: 'Gemini (second opinion)', ollama_cloud: 'Ollama cloud (backup AI)', deepseek: 'DeepSeek (reviewer + backup AI)', huggingface: 'Hugging Face (model downloads)'};
   const aiNotes = {
-    ollama_cloud: `<p class="soft-label">Answers when the local Ollama model is unavailable (before Groq and Gemini), and reviews when Gemini cannot. Device names, users, IP and MAC addresses are masked before sending. Needs credits or a plan on ollama.com: without them it is skipped and checked again every hour. It never runs or approves anything.</p><label>Model id<input id="ti-model-ollama_cloud" class="field-input" maxlength="100" placeholder="gpt-oss:120b"></label>
+    deepseek: `<p class="soft-label">Reviews diagnoses when Gemini cannot (first stand-in reviewer), and answers when Ollama, Ollama cloud and Groq are all unavailable. It never reviews its own answer. DeepSeek is hosted in China: device names, users, IP and MAC addresses are masked before sending, and only masked data leaves this server. Needs a balance on platform.deepseek.com: without it it is skipped and checked again every hour. It never runs or approves anything.</p><label>Reviewer model id<input id="ti-model-deepseek" class="field-input" maxlength="64" placeholder="deepseek-v4-pro"></label>
+      <label>Backup model id<input id="ti-backup-model-deepseek" class="field-input" maxlength="64" placeholder="deepseek-flash"></label>
+      <label><input id="ti-enabled-deepseek" type="checkbox"> Use as stand-in reviewer and backup AI</label>`,
+    ollama_cloud: `<p class="soft-label">Answers when the local Ollama model is unavailable (before Groq, DeepSeek and Gemini), and reviews when Gemini and DeepSeek cannot. Device names, users, IP and MAC addresses are masked before sending. Needs credits or a plan on ollama.com: without them it is skipped and checked again every hour. It never runs or approves anything.</p><label>Model id<input id="ti-model-ollama_cloud" class="field-input" maxlength="100" placeholder="gpt-oss:120b"></label>
       <label><input id="ti-enabled-ollama_cloud" type="checkbox"> Use as backup AI and stand-in reviewer</label>`,
     huggingface: `<p class="soft-label">Used to check a Hugging Face model (public, has a GGUF file) before the local Ollama downloads it from the AI model menu. No device data is sent.</p>
       <label><input id="ti-enabled-huggingface" type="checkbox"> Use this token for Hub checks</label>`,
@@ -53,7 +57,7 @@
   for (const [provider, label] of Object.entries(cards)) {
     const verifier = provider === 'gemini';
     const aiAccount = Boolean(aiNotes[provider]);
-    const hasModel = verifier || provider === 'ollama_cloud';
+    const hasModel = verifier || provider === 'ollama_cloud' || provider === 'deepseek';
     const card = document.createElement('form'); card.className = 'ti-provider-card'; card.id = `ti-config-${provider}`;
     card.innerHTML = `<h3>${label}</h3><label>API key<input id="ti-key-${provider}" class="field-input" type="password" autocomplete="off" maxlength="256" placeholder="Leave blank to keep the saved keys"></label><div class="button-row"><button type="button" class="ghost-button" data-show="${provider}">Show key</button><button type="button" class="ghost-button" data-add="${provider}">Add as extra key</button></div>
       <p class="soft-label">Up to 5 keys. When one key reaches its limit or is rejected, the next key is used. ${providers[provider] ? 'Uploads use key 1. ' : ''}A key typed here and saved with Save / update replaces all saved keys.</p><div id="ti-keys-${provider}" class="ti-keys"></div>
@@ -69,6 +73,7 @@
         enabled: $(`ti-enabled-${provider}`).checked,
         per_minute: Number($(`ti-minute-${provider}`).value), per_day: Number($(`ti-day-${provider}`).value)};
       if (hasModel) payload.model = $(`ti-model-${provider}`).value.trim(); else if (!aiAccount) payload.upload_authorized = $(`ti-submit-${provider}`).checked;
+      if ($(`ti-backup-model-${provider}`)) payload.backup_model = $(`ti-backup-model-${provider}`).value.trim();
       if (input.value.trim()) payload.api_key = input.value.trim();
       try { renderSettings(await api(`/${provider}/settings`, post(payload))); }
       finally { input.value = ''; input.type = 'password'; card.querySelector('[data-show]').textContent = 'Show key'; }
@@ -92,6 +97,7 @@
     $(`ti-authorized-${p}`).checked = data.policy.business_authorized; $(`ti-enabled-${p}`).checked = data.policy.enabled;
     if ($(`ti-submit-${p}`)) $(`ti-submit-${p}`).checked = data.policy.upload_authorized;
     if ($(`ti-model-${p}`)) $(`ti-model-${p}`).value = data.policy.model || '';
+    if ($(`ti-backup-model-${p}`)) $(`ti-backup-model-${p}`).value = data.policy.backup_model || '';
     $(`ti-basis-${p}`).value = data.policy.use_basis;
     $(`ti-minute-${p}`).value = data.policy.per_minute; $(`ti-day-${p}`).value = data.policy.per_day;
     textResult(`ti-status-${p}`, `${data.configured ? `${(data.keys || []).length} key(s) configured` : 'No usable key'} · ${data.enabled ? 'Enabled' : 'Disabled'} · ${data.connection.state}. Storage: ${data.storage}. Requests: ${data.usage.minute}/${data.policy.per_minute} this minute; ${data.usage.day}/${data.policy.per_day} today. Last success: ${stamp(data.connection.last_success)}. ${data.credential_error || ''}`);
